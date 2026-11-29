@@ -15506,6 +15506,66 @@ print(hijacked)
       description: 'movl stores socket state (SYN_RECV=1) and proto (TCP=6) into stack slots; free_socket\'s movl zeroes all fields simulating socket deallocation during the RST race; spray_slab\'s movl writes 0xDEADBEEF and 0xCAFEBABE as controlled function pointers into the reclaimed memory — addl in deref_subflow sums the attacker-planted values through the stale subflow pointer, demonstrating the remote kernel code execution path',
     },
   },
+  {
+    id: 'crypto-downgrade',
+    name: 'CRYPTO DOWNGRADE',
+    severity: 'CRITICAL',
+    category: 'Information Disclosure',
+    description: 'Attacker forces protocol negotiation to a weak version, replacing strong cryptography with a trivially breakable cipher that exposes secrets.',
+    explanation:
+      'Cryptographic downgrade attacks (CWE-757, "Selection of Less-Secure Algorithm During Negotiation") exploit ' +
+      'version-negotiation logic: an active network adversary intercepts the handshake and forces the server to ' +
+      'accept the weakest supported protocol version, which uses broken or export-grade cryptography. ' +
+      'POODLE (CVE-2014-3566) forced TLS connections back to SSL 3.0, whose CBC padding oracle leaked one plaintext ' +
+      'byte per 256 requests — browsers deprecated SSL 3.0 entirely in response. FREAK (CVE-2015-0204) downgraded ' +
+      'RSA key exchange to 512-bit export ciphers, factorable in hours on EC2, affecting 36% of HTTPS sites at ' +
+      'disclosure. Logjam (CVE-2015-4000) forced Diffie-Hellman to 512-bit export groups, breaking forward secrecy ' +
+      'for HTTPS, SMTP, and SSH across 8.4% of top-1M domains. DROWN (CVE-2016-0800) used SSLv2 support on a server ' +
+      'to decrypt modern TLS sessions via a cross-protocol Bleichenbacher attack, compromising 33% of all HTTPS ' +
+      'servers. The pattern recurs: CVE-2020-13777 (GnuTLS) silently skipped session-ticket encryption, allowing ' +
+      'passive eavesdropping; CVE-2024-41996 revived a DH timing side-channel reminiscent of Raccoon. ' +
+      'In the assembly, `cmpl` checks the attacker-supplied version against the minimum threshold — the downgraded ' +
+      'version passes because it meets the floor but not the ceiling. The weak path uses `addl` (a reversible ' +
+      'operation the attacker can undo by subtracting the known version) instead of `imull` (simulating strong ' +
+      'crypto), so the secret is trivially recoverable from the ciphertext.',
+    code:
+`# CVE pattern: attacker forces weak protocol — crypto becomes reversible
+class TLSServer:
+    def __init__(self, max_ver, min_ver):
+        self.max_ver = max_ver
+        self.min_ver = min_ver
+        self.selected = 0
+        self.strong = 0
+
+    def negotiate(self, client_ver):
+        if client_ver >= self.max_ver:
+            self.selected = self.max_ver
+            self.strong = 1
+        elif client_ver >= self.min_ver:
+            self.selected = client_ver
+            self.strong = 0
+        else:
+            self.selected = 0
+        return self.selected
+
+    def protect(self, secret):
+        if self.strong == 1:
+            result = secret * self.selected
+        else:
+            result = secret + self.selected
+        return result
+
+server = TLSServer(13, 10)
+server.negotiate(10)
+secret = 3405691582
+leaked = server.protect(secret)
+print(leaked)
+`,
+    badAsm: {
+      patterns: ['cmpl', 'addl'],
+      description: 'cmpl checks the attacker-supplied client version against the minimum threshold — it passes the >= min_ver check but not >= max_ver, selecting the weak path; addl combines secret with the downgraded version using reversible addition instead of imull\'s strong multiplication, letting the attacker recover the plaintext by subtracting the known version value from the ciphertext',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
