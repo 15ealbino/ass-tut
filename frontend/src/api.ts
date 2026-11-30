@@ -75,6 +75,11 @@ export interface LineMapping {
   // (%gs:/%fs:) mode is the stack-canary access -fstack-protector-strong emits.
   // Counts are of operands; only nonzero modes are present.
   addressing_counts?: Record<string, number>
+  // Immediate map: the distinct immediate operands ($5, $10, $0) this Python
+  // line's asm embeds, in first-appearance order — the literal Python constant
+  // traced straight to the machine-code operand it becomes. Where addressing_counts
+  // only counts THAT an operand is an immediate, this shows WHICH value.
+  immediates?: string[]
 }
 
 export interface StrengthHint {
@@ -190,6 +195,18 @@ export interface AddressingSummary {
   addressing_totals: Record<string, number>
 }
 
+export interface ImmediateSummary {
+  // Program-wide immediate map: each distinct immediate operand ($5, $10, $.LC0)
+  // mapped to the number of instructions that use it, ordered literals-first then
+  // by descending count. `literals` / `addresses` are the counts of DISTINCT
+  // immediates of each kind — "how many different numbers the program embeds" vs
+  // "how many different addresses the compiler materialised ($.LC0 string
+  // literals)".
+  immediate_totals: Record<string, number>
+  literals: number
+  addresses: number
+}
+
 export interface GlossaryEntry {
   // One distinct x86 mnemonic present in the compiled asm, with a plain-English
   // meaning. `base` is the canonical opcode family; `category` matches the
@@ -220,6 +237,9 @@ export interface CompileResponse {
   branch_summary?: BranchSummary | null
   // Present for the transpile pipeline; absent/null for pyghidra.
   addressing_summary?: AddressingSummary | null
+  // Present for the transpile pipeline; absent/null for pyghidra. The actual
+  // immediate constants each Python line's asm embeds.
+  immediate_summary?: ImmediateSummary | null
   // Glossary of the distinct mnemonics in the compiled asm (transpile pipeline).
   asm_glossary?: GlossaryEntry[]
   // Source-level arithmetic strength hints (transpile pipeline); null/absent for
