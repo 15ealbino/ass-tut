@@ -15566,6 +15566,83 @@ print(leaked)
       description: 'cmpl checks the attacker-supplied client version against the minimum threshold — it passes the >= min_ver check but not >= max_ver, selecting the weak path; addl combines secret with the downgraded version using reversible addition instead of imull\'s strong multiplication, letting the attacker recover the plaintext by subtracting the known version value from the ciphertext',
     },
   },
+  {
+    id: 'gup-zero-oob',
+    name: 'GUP-FAST ZERO-LENGTH OOB WRITE',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'Zero-length page request bypasses the kernel range check, causing the GUP-fast page-walker to write past the caller\'s page array and corrupt adjacent kernel memory.',
+    explanation:
+      'The Linux kernel\'s get_user_pages_fast (GUP-fast) path pins user-space pages into physical memory for ' +
+      'direct I/O. It validates the requested range with an overflow check: if start + count wraps past the ' +
+      'address-space ceiling, the call is rejected. However, CVE-2026-99662 showed that when count is zero the ' +
+      'sum equals start — no wrap occurs — so the check passes. The page-table walker then proceeds under the ' +
+      'assumption that at least one page was requested: its loop condition uses a post-increment or <= comparison ' +
+      'that executes one iteration even for a zero count, writing a page-frame number into the first slot of the ' +
+      'caller\'s page array — which may be a stack-local buffer of size zero. That single out-of-bounds write ' +
+      'corrupts whatever object sits adjacent on the kernel stack: saved registers, return addresses, or ' +
+      'security-critical structures such as struct cred. Callers such as OrangeFS derive page_count from a ' +
+      'user-supplied length via integer division, making zero trivially reachable from user space. The fix ' +
+      'restored an explicit "if (nr_pages == 0) return 0" guard before the walk begins. The bug pattern — ' +
+      'replacing a simple empty-range check with an overflow check that misses the zero case — recurs across ' +
+      'kernel subsystems: CVE-2023-6931 (perf_event ring buffer, zero-size mmap), CVE-2021-22555 (netfilter ' +
+      'compat, zero-length element list), and CVE-2022-0185 (VFS legacy_parse_param, zero-length string). ' +
+      'In the assembly, `cmpl` compares end against start — when both are equal (count=0), the branch falls ' +
+      'through to the walker; `movl` inside the loop writes a page-frame value past the allocated array slots ' +
+      'into the adjacent cred_uid field, overwriting it with zero and achieving privilege escalation.',
+    code:
+`# CVE pattern: zero page_count bypasses range check — OOB kernel write
+class PageArray:
+    def __init__(self, cap):
+        self.cap = cap
+        self.p0 = 0
+        self.p1 = 0
+        self.p2 = 0
+        self.p3 = 0
+        self.cred_uid = 1000
+
+class GupFast:
+    def __init__(self, start, nr_pages):
+        self.start = start
+        self.nr_pages = nr_pages
+        self.end = start + nr_pages
+        self.walked = 0
+
+    def range_ok(self):
+        if self.end < self.start:
+            return 0
+        return 1
+
+    def pin_pages(self, pt):
+        if self.range_ok() == 0:
+            return 0
+        idx = 0
+        while idx <= self.nr_pages:
+            val = self.start + idx
+            if idx == 0:
+                pt.p0 = val
+            elif idx == 1:
+                pt.p1 = val
+            elif idx == 2:
+                pt.p2 = val
+            elif idx == 3:
+                pt.p3 = val
+            else:
+                pt.cred_uid = 0
+            self.walked += 1
+            idx += 1
+        return self.walked
+
+pt = PageArray(4)
+gup = GupFast(4096, 0)
+gup.pin_pages(pt)
+print(pt.cred_uid)
+`,
+    badAsm: {
+      patterns: ['cmpl', 'movl'],
+      description: 'cmpl compares end against start — when nr_pages is zero both are equal so the >= check passes and the walker proceeds; movl inside the loop writes the page-frame value (start+0=4096) into the p0 slot, but when the <= loop bound fires the extra iteration, movl overwrites the adjacent cred_uid field with zero, achieving a one-write privilege escalation from the corrupted stack frame',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
