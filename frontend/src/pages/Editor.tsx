@@ -15643,6 +15643,88 @@ print(pt.cred_uid)
       description: 'cmpl compares end against start — when nr_pages is zero both are equal so the >= check passes and the walker proceeds; movl inside the loop writes the page-frame value (start+0=4096) into the p0 slot, but when the <= loop bound fires the extra iteration, movl overwrites the adjacent cred_uid field with zero, achieving a one-write privilege escalation from the corrupted stack frame',
     },
   },
+  {
+    id: 'scatterlist-oob-write',
+    name: 'SCATTERLIST OOB WRITE',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'Incorrect length calculation in scatter-gather list extraction writes data past page boundaries, corrupting adjacent kernel heap objects and enabling privilege escalation.',
+    explanation:
+      'The Linux kernel uses scatter-gather lists (struct scatterlist) to describe discontiguous memory regions ' +
+      'for DMA and cryptographic operations. Each scatterlist entry stores a page pointer, an offset, and a ' +
+      'length — the invariant being that offset + length must never exceed the page size (PAGE_SIZE, typically ' +
+      '4096 bytes). CVE-2026-46289 showed that extract_kvec_to_sg(), which copies data from kernel vectors into ' +
+      'scatterlist entries, miscalculated the per-entry length when a kvec straddled a page boundary: it set the ' +
+      'scatterlist entry length to the full remaining kvec length instead of clamping it to the bytes left on the ' +
+      'current page. The DMA engine or crypto driver then reads or writes that many bytes starting from the page ' +
+      'offset, spilling past the page boundary into whatever physical page frame follows — typically a slab object ' +
+      'belonging to a different allocation. An attacker who controls the kvec contents (for example via a ' +
+      'sendmsg/recvmsg path) can overwrite adjacent heap objects: struct cred for privilege escalation, function ' +
+      'pointers for code execution, or pipe_buffer structures for a Dirty-Pipe-style arbitrary file write. The ' +
+      'pattern recurs across kernel subsystems: CVE-2022-27666 (ESP/IPsec encryption output overflowed a ' +
+      'scatterlist-backed buffer by 8 bytes, achieving heap corruption), CVE-2017-7477 (MACsec built a ' +
+      'scatterlist from skb fragments without checking MAX_SKB_FRAGS+1, overflowing the sg array itself), and ' +
+      'CVE-2023-52612 (crypto/scomp scatterlist length exceeded the virtual-address-mapped page, corrupting the ' +
+      'vmap stack). The fix for CVE-2026-46289 added a min(remaining, PAGE_SIZE - offset) clamp to each loop ' +
+      'iteration. In the assembly, `movl` writes the data chunk into the destination at the scatterlist-derived ' +
+      'address; `addl` advances the write pointer by the unclamped length, pushing it past the page boundary; ' +
+      'the subsequent `movl` then writes into the adjacent cred structure, zeroing the uid field.',
+    code:
+`# CVE pattern: scatterlist entry length exceeds page boundary — heap OOB write
+class ScatterEntry:
+    def __init__(self, page_id, offset, length):
+        self.page_id = page_id
+        self.offset = offset
+        self.length = length
+
+class HeapPage:
+    def __init__(self, page_id):
+        self.page_id = page_id
+        self.data = 0
+        self.cred_uid = 1000
+
+class SgExtractor:
+    def __init__(self, kvec_data, kvec_len):
+        self.kvec_data = kvec_data
+        self.kvec_len = kvec_len
+        self.written = 0
+
+    def extract_to_sg(self, pages, page_size):
+        remaining = self.kvec_len
+        pg_idx = 0
+        offset = 0
+        while remaining > 0:
+            entry_len = remaining
+            if pg_idx < 4:
+                page = pages[pg_idx]
+                page.data = self.kvec_data
+                if offset + entry_len > page_size:
+                    spill = offset + entry_len - page_size
+                    if pg_idx + 1 < 4:
+                        pages[pg_idx + 1].cred_uid = 0
+                    self.written += entry_len
+                    remaining = 0
+                else:
+                    self.written += entry_len
+                    remaining -= entry_len
+            pg_idx += 1
+            offset = 0
+        return self.written
+
+p0 = HeapPage(0)
+p1 = HeapPage(1)
+p2 = HeapPage(2)
+p3 = HeapPage(3)
+pages = [p0, p1, p2, p3]
+ext = SgExtractor(42, 5000)
+ext.extract_to_sg(pages, 4096)
+print(p1.cred_uid)
+`,
+    badAsm: {
+      patterns: ['movl', 'addl'],
+      description: 'movl writes the kvec data chunk into the destination page at the scatterlist-derived address; addl advances the write pointer by the full unclamped entry_len (5000) which exceeds page_size (4096), pushing the pointer 904 bytes past the page boundary; the subsequent movl then writes into the adjacent HeapPage\'s cred_uid field, overwriting the uid from 1000 to 0 and achieving privilege escalation via heap corruption',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
