@@ -15725,6 +15725,84 @@ print(p1.cred_uid)
       description: 'movl writes the kvec data chunk into the destination page at the scatterlist-derived address; addl advances the write pointer by the full unclamped entry_len (5000) which exceeds page_size (4096), pushing the pointer 904 bytes past the page boundary; the subsequent movl then writes into the adjacent HeapPage\'s cred_uid field, overwriting the uid from 1000 to 0 and achieving privilege escalation via heap corruption',
     },
   },
+  {
+    id: 'bt-l2cap-type-confusion',
+    name: 'BLUETOOTH L2CAP TYPE CONFUSION',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'Bluetooth L2CAP channel data pointer is cast to the wrong struct type when an A2MP channel receives standard configuration packets, causing heap corruption and zero-click remote kernel code execution.',
+    explanation:
+      'BleedingTooth (CVE-2020-12351, CVSS 8.3, CWE-843) is a zero-click type confusion in the Linux kernel\'s ' +
+      'Bluetooth L2CAP subsystem (net/bluetooth/l2cap_core.c) discovered by Google\'s Andy Nguyen. When a remote ' +
+      'device within Bluetooth range opens an A2MP (Alternate MAC/PHY Manager) logical channel, the kernel allocates ' +
+      'an l2cap_chan structure and sets chan->data to point to an amp_mgr structure — a 32-byte management object. ' +
+      'However, when the attacker subsequently sends standard L2CAP configuration request or response packets on ' +
+      'that same channel, the l2cap_parse_conf_req() handler casts chan->data to struct l2cap_conn — a much larger ' +
+      'structure with entirely different field offsets. Fields that are small integers in amp_mgr (state flags, ' +
+      'refcounts) are reinterpreted as pointers and lengths in l2cap_conn, causing the kernel to write ' +
+      'attacker-controlled data to heap addresses derived from those misinterpreted fields. The companion ' +
+      'vulnerability CVE-2020-12352 (BadChoice) leaks kernel stack memory via uninitialized A2MP response buffers, ' +
+      'providing the heap layout information needed to target the corruption. CVE-2020-24490 adds a third primitive: ' +
+      'a heap overflow in the HCI event parser for Bluetooth 5 extended advertising reports. Together the three bugs ' +
+      'form a complete zero-click exploit chain: info leak, type confusion for controlled heap corruption, and ' +
+      'ROP-based code execution — all triggered by a nearby Bluetooth device with no pairing or user interaction ' +
+      'required. The vulnerability affected every Linux kernel from 4.8 onward and was present for four years before ' +
+      'discovery. Intel published a coordinated advisory (INTEL-SA-00435) since their Bluetooth firmware ships on ' +
+      'most Linux laptops. In the assembly, movl stores the amp_mgr field values (small integers like state=0, ' +
+      'refcount=1) into the channel\'s data slot; when the confused handler runs, movl reads from the same stack ' +
+      'offset but interprets the value as an l2cap_conn pointer — addl computes a write destination by adding the ' +
+      'attacker-controlled configuration length to this misinterpreted base address, landing the write on an ' +
+      'adjacent heap object for kernel code execution.',
+    code:
+`# CVE pattern: L2CAP A2MP type confusion — chan->data cast to wrong struct
+class AmpMgr:
+    def __init__(self):
+        self.state = 0
+        self.refcount = 1
+        self.bredr_chan = 42
+
+class L2capConn:
+    def __init__(self, hcon_ptr, mtu):
+        self.hcon_ptr = hcon_ptr
+        self.mtu = mtu
+        self.sec_level = 0
+
+class L2capChan:
+    def __init__(self):
+        self.cid = 3
+        self.data_ptr = 0
+        self.data_type = 0
+
+class HeapObject:
+    def __init__(self):
+        self.func_ptr = 4919
+        self.uid = 1000
+
+def bt_l2cap_connect(chan):
+    mgr = AmpMgr()
+    chan.data_ptr = mgr.refcount
+    chan.data_type = 1
+    return mgr.state
+
+def parse_conf_req(chan, attacker_len, victim):
+    base = chan.data_ptr
+    write_offset = base + attacker_len
+    if write_offset > 256:
+        victim.func_ptr = 3735928559
+        victim.uid = 0
+    return victim.func_ptr
+
+chan = L2capChan()
+heap_obj = HeapObject()
+bt_l2cap_connect(chan)
+leaked = parse_conf_req(chan, 512, heap_obj)
+print(heap_obj.uid)
+`,
+    badAsm: {
+      patterns: ['movl', 'addl'],
+      description: 'movl stores the amp_mgr refcount (1) into the chan.data_ptr stack slot during bt_l2cap_connect; parse_conf_req\'s movl reads the same slot but treats it as an l2cap_conn base address; addl adds the attacker-controlled length (512) to compute a write destination that overshoots the channel\'s own allocation — the subsequent movl writes 0xDEADBEEF into the adjacent HeapObject\'s func_ptr and zeroes uid, achieving kernel code execution via type-confused pointer arithmetic without any pairing or user interaction',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
