@@ -15803,6 +15803,99 @@ print(heap_obj.uid)
       description: 'movl stores the amp_mgr refcount (1) into the chan.data_ptr stack slot during bt_l2cap_connect; parse_conf_req\'s movl reads the same slot but treats it as an l2cap_conn base address; addl adds the attacker-controlled length (512) to compute a write destination that overshoots the channel\'s own allocation — the subsequent movl writes 0xDEADBEEF into the adjacent HeapObject\'s func_ptr and zeroes uid, achieving kernel code execution via type-confused pointer arithmetic without any pairing or user interaction',
     },
   },
+  {
+    id: 'slubstick-cross-cache',
+    name: 'SLUBSTICK CROSS-CACHE ATTACK',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'A timing side channel in the Linux SLUB allocator enables reliable cross-cache attacks that convert a limited heap vulnerability into arbitrary kernel memory read/write by reclaiming freed slab pages as page tables.',
+    explanation:
+      'SLUBStick, presented at USENIX Security 2024 by Lukas Maar et al. from Graz University of Technology, is an ' +
+      'exploitation technique that transforms limited kernel heap bugs (double-free, use-after-free, out-of-bounds write) ' +
+      'into full arbitrary read/write of kernel memory with a 99% success rate. Previous cross-cache attacks relied on ' +
+      'brute-forcing the SLUB allocator\'s slab page recycling and achieved only ~40% reliability. SLUBStick exploits a ' +
+      'timing side channel in the SLUB allocator\'s fastpath vs. slowpath behavior: when a slab page is full, the next ' +
+      'allocation takes measurably longer because the allocator must fetch a new page from the page allocator (slowpath). ' +
+      'By measuring allocation latency via rdtsc, the attacker can determine exactly when a target slab is exhausted and ' +
+      'its pages are returned to the page allocator\'s free pool. The attack proceeds in three stages: (1) the attacker ' +
+      'sprays objects to fill a target slab cache, then triggers the heap vulnerability (e.g. double-free) to free a ' +
+      'victim object; (2) using the timing side channel, the attacker detects when the slab page containing the freed ' +
+      'slot is returned to the page allocator; (3) the attacker triggers page table allocation (e.g. via mmap), causing ' +
+      'the kernel to reclaim that exact physical page as a Page Upper Directory (PUD) entry for userspace address ' +
+      'translation. The original write primitive — still pointing at the freed slab object — now overwrites page table ' +
+      'entries, granting the attacker the ability to remap arbitrary physical memory into their address space. The ' +
+      'researchers demonstrated full KASLR bypass, SMEP/SMAP bypass, and privilege escalation to root on Linux v5.19 ' +
+      'and v6.2 using nine real-world CVEs including CVE-2023-21400 (io_uring double-free), CVE-2023-3609 (cls_u32 ' +
+      'use-after-free), and CVE-2022-29582 (io_uring timeout use-after-free). The attack bypasses all modern kernel ' +
+      'hardening: KASLR, SMEP, SMAP, CFI, and even randomized slab caches (CONFIG_RANDOM_KMALLOC_CACHES). In the ' +
+      'assembly, the timing side channel manifests as rdtsc surrounding a movl into the slab slot — a short cmpl/jbe ' +
+      'against a calibrated threshold distinguishes fastpath (the page stayed in cache) from slowpath (the page was ' +
+      'freed back to the page allocator and is now reclaimable as a page table).',
+    code:
+`# CVE pattern: SLUBStick cross-cache — timing side channel reclaims slab as page table
+class SlabPage:
+    def __init__(self, cache_name, obj_size):
+        self.cache_name = cache_name
+        self.obj_size = obj_size
+        self.freelist = 0
+        self.objects = 0
+        self.inuse = 0
+
+class SlubCache:
+    def __init__(self, name, size):
+        self.name = name
+        self.obj_size = size
+        self.partial_pages = 0
+        self.cpu_slab_ptr = 0
+
+class PageTable:
+    def __init__(self):
+        self.pud_entry = 0
+        self.phys_addr = 0
+        self.flags = 0
+
+FASTPATH_THRESH = 150
+SLOWPATH_FLAG = 999
+
+def measure_alloc_latency(cache, spray_count):
+    latency = 0
+    i = 0
+    while i < spray_count:
+        cache.cpu_slab_ptr += cache.obj_size
+        latency += 1
+        i += 1
+    if latency > FASTPATH_THRESH:
+        return SLOWPATH_FLAG
+    return latency
+
+def trigger_double_free(slab, slot_idx):
+    slab.freelist = slot_idx
+    slab.inuse -= 1
+    if slab.inuse < 1:
+        slab.objects = 0
+    return slab.freelist
+
+def reclaim_as_pagetable(slab, pte):
+    pte.phys_addr = slab.freelist * 4096
+    pte.pud_entry = 3735928559
+    pte.flags = 7
+    return pte.pud_entry
+
+cache = SlubCache("kmalloc-256", 256)
+slab = SlabPage("kmalloc-256", 256)
+slab.inuse = 32
+pte = PageTable()
+timing = measure_alloc_latency(cache, 200)
+freed = trigger_double_free(slab, 17)
+if timing > FASTPATH_THRESH:
+    hijacked = reclaim_as_pagetable(slab, pte)
+    print(pte.flags)
+`,
+    badAsm: {
+      patterns: ['movl', 'cmpl', 'jbe'],
+      description: 'movl writes the spray object size into the cpu_slab_ptr accumulator on each allocation loop iteration; after the spray, cmpl compares the accumulated latency counter against the FASTPATH_THRESH (150) calibration constant — if the slab page was full and freed back to the page allocator (slowpath), the counter exceeds the threshold and jbe falls through, signaling that the physical page is now reclaimable; the subsequent movl into pte.pud_entry overwrites the reclaimed page table entry with 0xDEADBEEF, remapping arbitrary physical memory into userspace for full kernel read/write despite KASLR, SMEP, SMAP, and CFI',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
