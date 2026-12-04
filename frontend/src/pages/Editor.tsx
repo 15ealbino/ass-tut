@@ -15896,6 +15896,75 @@ if timing > FASTPATH_THRESH:
       description: 'movl writes the spray object size into the cpu_slab_ptr accumulator on each allocation loop iteration; after the spray, cmpl compares the accumulated latency counter against the FASTPATH_THRESH (150) calibration constant — if the slab page was full and freed back to the page allocator (slowpath), the counter exceeds the threshold and jbe falls through, signaling that the physical page is now reclaimable; the subsequent movl into pte.pud_entry overwrites the reclaimed page table entry with 0xDEADBEEF, remapping arbitrary physical memory into userspace for full kernel read/write despite KASLR, SMEP, SMAP, and CFI',
     },
   },
+  {
+    id: 'argc-zero-oob',
+    name: 'ARGC-ZERO ARGV OVERFLOW',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'SUID binary processes argv without checking argc; when argc==0, an out-of-bounds write past argv overwrites envp[0], injecting a malicious environment variable for root code execution.',
+    explanation:
+      'Argc-zero argv overflow (CWE-787 / CWE-125) exploits the assumption that every program receives at least one ' +
+      'argument (the program name). On Linux, execve() permits argc==0: the argv array is empty, argv[0] is NULL, and ' +
+      'argv[1] points into the environment pointer array (envp) because the kernel places argv and envp contiguously on ' +
+      'the stack. A SUID-root program that reads or writes argv[n] without checking argc performs an out-of-bounds access ' +
+      'into envp, letting an unprivileged attacker inject arbitrary environment variables — most critically GCONV_PATH, ' +
+      'which makes glibc load an attacker-supplied shared library, achieving code execution as root. ' +
+      'CVE-2021-4034 (PwnKit, CVSS 7.8) is the definitive example: polkit\'s pkexec, a SUID-root binary installed by ' +
+      'default on virtually every Linux distribution, processed argv[1] without validating argc > 1. Discovered by Qualys ' +
+      'in January 2022, the bug had existed since pkexec\'s initial commit in May 2009 — 13 years undetected. Any local ' +
+      'user could gain root on Ubuntu, Debian, Fedora, CentOS, and every major distribution with a trivial exploit. ' +
+      'In the assembly, `cmpl` checks argc against zero but the existing code path falls through without branching; ' +
+      '`movl` writes the GCONV_PATH address (0xDEADBEEF) into the envp[0] stack offset — the same `addl` that combines ' +
+      'the environment value with the SUID effective-uid produces a result the attacker fully controls.',
+    code:
+`# CVE pattern: argc==0 — argv OOB write overwrites envp[0] for SUID root
+class ArgvLayout:
+    def __init__(self, argc):
+        self.argc = argc
+        self.argv0 = 0
+        self.null_term = 0
+        self.envp0 = 1337
+        self.envp1 = 42
+
+    def pkexec_main(self, n):
+        if self.argc == 0:
+            self.envp0 = n
+        else:
+            self.argv0 = n
+        return self.envp0
+
+class SuidBinary:
+    def __init__(self, real_uid):
+        self.euid = 0
+        self.ruid = real_uid
+        self.gconv_loaded = 0
+        self.escalated = 0
+
+    def load_gconv(self, env_val):
+        if env_val > 1000000:
+            self.gconv_loaded = 1
+        return self.gconv_loaded
+
+    def exec_payload(self):
+        if self.gconv_loaded == 1:
+            self.ruid = self.euid
+            self.escalated = 1
+        return self.escalated
+
+layout = ArgvLayout(0)
+gconv_path = 3735928559
+layout.pkexec_main(gconv_path)
+suid = SuidBinary(1000)
+suid.load_gconv(layout.envp0)
+suid.exec_payload()
+result = suid.ruid + suid.escalated
+print(result)
+`,
+    badAsm: {
+      patterns: ['cmpl', 'movl'],
+      description: 'cmpl checks argc==0 but the existing code path falls through without bailing out; movl writes the GCONV_PATH value (0xDEADBEEF) into the envp[0] stack slot — the out-of-bounds write past the empty argv array overwrites the first environment pointer, letting glibc load an attacker-supplied shared library as root',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
