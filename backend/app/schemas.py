@@ -104,6 +104,13 @@ class LineMapping(BaseModel):
     # Counts are of operands; only nonzero modes are present. Empty for the
     # pyghidra pipeline, which computes no per-line addressing map.
     addressing_counts: Dict[str, int] = Field(default_factory=dict)
+    # Immediate map: the distinct immediate operands ($5, $10, $0) this Python
+    # line's assembly embeds, in first-appearance order — the literal Python
+    # constant traced straight to the machine-code operand it becomes. Where the
+    # addressing map only counts THAT an operand is an immediate, this shows WHICH
+    # value. Empty when the line embeds no immediates, and for the pyghidra
+    # pipeline, which computes no per-line immediate map.
+    immediates: List[str] = Field(default_factory=list)
 
 
 class Hotspot(BaseModel):
@@ -218,6 +225,20 @@ class AddressingSummary(BaseModel):
     addressing_totals: Dict[str, int] = Field(default_factory=dict)
 
 
+class ImmediateSummary(BaseModel):
+    # Program-wide immediate map.
+    #   immediate_totals — each distinct immediate operand ($5, $10, $.LC0) mapped
+    #                      to the number of instructions that use it, ordered
+    #                      literals-first then by descending count (then text).
+    #   literals         — number of DISTINCT literal (numeric) immediates: "how
+    #                      many different numbers the program embeds".
+    #   addresses        — number of DISTINCT address (symbolic) immediates, e.g.
+    #                      $.LC0 string-literal addresses the compiler materialised.
+    immediate_totals: Dict[str, int] = Field(default_factory=dict)
+    literals: int = 0
+    addresses: int = 0
+
+
 class GlossaryEntry(BaseModel):
     # One distinct x86 mnemonic present in the compiled asm, with a plain-English
     # meaning. `base` is the canonical opcode family (e.g. "mov"), `category` is
@@ -267,6 +288,9 @@ class CompileResponse(BaseModel):
     # Present for the transpile pipeline; None for pyghidra (no per-line
     # addressing map).
     addressing_summary: Optional[AddressingSummary] = None
+    # Present for the transpile pipeline; None for pyghidra (no per-line immediate
+    # map). The actual immediate constants each Python line's asm embeds.
+    immediate_summary: Optional[ImmediateSummary] = None
     # Glossary of the distinct mnemonics in the compiled asm. Empty for the
     # pyghidra pipeline, which does not annotate its disassembly.
     asm_glossary: List[GlossaryEntry] = Field(default_factory=list)
