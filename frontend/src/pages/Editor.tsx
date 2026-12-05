@@ -15965,6 +15965,78 @@ print(result)
       description: 'cmpl checks argc==0 but the existing code path falls through without bailing out; movl writes the GCONV_PATH value (0xDEADBEEF) into the envp[0] stack slot — the out-of-bounds write past the empty argv array overwrites the first environment pointer, letting glibc load an attacker-supplied shared library as root',
     },
   },
+  {
+    id: 'fini-array-hijack',
+    name: 'FINI_ARRAY DESTRUCTOR HIJACK',
+    severity: 'CRITICAL',
+    category: 'Code Execution',
+    description: 'Arbitrary write overwrites ELF .fini_array destructor pointers so process exit jumps to attacker-chosen code.',
+    explanation:
+      'The .fini_array hijack (CWE-123 / CWE-233 adjacent) exploits the ELF binary format\'s destructor mechanism. ' +
+      'When a program calls exit() or returns from main(), glibc\'s __run_exit_handlers invokes the dynamic linker\'s ' +
+      '_dl_fini, which walks each loaded library\'s DT_FINI_ARRAY — an array of function pointers executed in reverse ' +
+      'order. If the attacker has an arbitrary-write primitive (format string %n, heap metadata corruption, OOB index), ' +
+      'they overwrite a .fini_array slot (or the l_info[DT_FINI_ARRAY] pointer in the link_map structure inside ld.so) ' +
+      'with the address of a one-gadget or system(). On process exit, the destructor dispatch calls the attacker\'s ' +
+      'address instead of the legitimate cleanup function. With Partial RELRO the .fini_array section remains writable; ' +
+      'Full RELRO marks it read-only, but the ld.so link_map\'s l_info pointer is still in writable memory — the ' +
+      'attacker redirects it to a forged array in .bss or on the heap. ' +
+      'CVE-2023-4911 (Looney Tunables, glibc ld.so GLIBC_TUNABLES overflow) provided the arbitrary-write primitive ' +
+      'that researchers chained with .fini_array redirection for local privilege escalation to root on Debian, Ubuntu, ' +
+      'and Fedora. CVE-2024-2961 (glibc iconv buffer overflow, CVSS 8.8) was exploited via the CNEXT chain to achieve ' +
+      'RCE through PHP applications — the exploit overwrote the __exit_funcs pointer in libc .bss to redirect ' +
+      'destructor dispatch to system("/bin/sh"). The technique dates to 2000 when .dtors (the predecessor section) ' +
+      'was first documented as an exploitation target on Bugtraq; modern variants target the ld.so link_map to bypass ' +
+      'Full RELRO. Calling _exit() instead of exit() bypasses destructors entirely, which is why hardened daemons use it. ' +
+      'In the assembly, movl writes the attacker\'s one-gadget address into the fini_slot stack offset representing ' +
+      'the .fini_array entry; the subsequent addl in run_destructors sums the hijacked slot value with the destructor ' +
+      'count — no integrity check (cmpl against a known-good value) guards the function pointer before the call, so ' +
+      'the exit path executes attacker-chosen code.',
+    code:
+`# CVE pattern: arbitrary write redirects .fini_array — exit() runs shellcode
+class FiniArray:
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.fini_slot0 = 4196352
+        self.fini_slot1 = 4196608
+        self.count = 2
+
+    def overwrite_slot(self, index, value):
+        if index == 0:
+            self.fini_slot0 = value
+        elif index == 1:
+            self.fini_slot1 = value
+        self.count = self.count
+        return index
+
+class LinkMap:
+    def __init__(self, fini_ptr):
+        self.fini_ptr = fini_ptr
+        self.base_addr = 0
+        self.redirected = 0
+
+    def redirect_fini(self, fake_array_addr):
+        self.fini_ptr = fake_array_addr
+        self.redirected = 1
+        return self.redirected
+
+    def run_destructors(self, fini):
+        result = fini.fini_slot0 + fini.fini_slot1
+        return result
+
+fini = FiniArray(2)
+lmap = LinkMap(4196352)
+one_gadget = 3735928559
+fini.overwrite_slot(0, one_gadget)
+lmap.redirect_fini(one_gadget)
+hijacked = lmap.run_destructors(fini)
+print(hijacked)
+`,
+    badAsm: {
+      patterns: ['movl', 'addl'],
+      description: 'movl writes the attacker\'s one-gadget address (0xDEADBEEF) into the fini_slot0 stack offset representing the .fini_array entry; addl in run_destructors sums the hijacked slot values with no integrity check — the exit path\'s destructor dispatch calls the overwritten function pointer, jumping to attacker-chosen code instead of legitimate cleanup',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
