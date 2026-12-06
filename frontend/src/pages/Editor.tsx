@@ -16037,6 +16037,83 @@ print(hijacked)
       description: 'movl writes the attacker\'s one-gadget address (0xDEADBEEF) into the fini_slot0 stack offset representing the .fini_array entry; addl in run_destructors sums the hijacked slot values with no integrity check — the exit path\'s destructor dispatch calls the overwritten function pointer, jumping to attacker-chosen code instead of legitimate cleanup',
     },
   },
+  {
+    id: 'sfop-signal-chain',
+    name: 'SEGFAULT-ORIENTED PROGRAMMING',
+    severity: 'CRITICAL',
+    category: 'Code Execution',
+    description: 'Chains deliberate segfaults through attacker-installed signal handlers to build arbitrary call sequences that bypass Intel CET.',
+    explanation:
+      'Segmentation Fault-Oriented Programming (SFOP) is a code-reuse attack presented at IEEE S&P 2026 and ' +
+      'DEF CON 34 by CISPA researchers Bajo & Goyal. It exploits 12 previously unknown weaknesses in the Linux ' +
+      'kernel\'s signal handling subsystem to bypass Intel Control-flow Enforcement Technology (CET) — the hardware ' +
+      'shadow stack and indirect branch tracking designed to stop ROP/JOP chains. The attacker installs a chain of ' +
+      'SIGSEGV handlers; each handler deliberately faults, transferring control to the next. The kernel saves ' +
+      'process context (RIP, RSP, RDI) into a signal frame on the user stack before each handler invocation. ' +
+      'By forging these saved registers, the attacker ensures that upon sigreturn, execution resumes at a chosen ' +
+      'gadget with fully controlled arguments — serially chaining arbitrarily many calls. Unlike SROP (single ' +
+      'sigreturn), SFOP chains indefinitely by faulting and recovering in sequence. Demonstrated against Nginx ' +
+      'and the Ladybird browser on Intel Tiger Lake+ with Linux 6.6+, the technique requires only a single ' +
+      'memory corruption primitive to begin the chain. Kernel patches addressing the signal-handling weaknesses ' +
+      'have been developed. ' +
+      'In the assembly, movl writes attacker-controlled gadget addresses into signal frame fields on the stack ' +
+      '(the forged saved_rip and saved_rdi); addl computes successive chain offsets — no integrity check verifies ' +
+      'the handler address because CET\'s ENDBR validation is bypassed through the kernel\'s own signal dispatch ' +
+      'path, which is a legitimate indirect branch target.',
+    code:
+`# CVE pattern: SFOP — signal chain bypasses CET via serial segfault handlers
+class SignalFrame:
+    def __init__(self, rip, rsp):
+        self.saved_rip = rip
+        self.saved_rsp = rsp
+        self.saved_rdi = 0
+        self.handler = 0
+        self.faulted = 0
+
+    def install_handler(self, addr):
+        self.handler = addr
+        return self.handler
+
+    def trigger_fault(self, payload):
+        self.saved_rip = payload
+        self.saved_rdi = payload * 2
+        self.faulted += 1
+        return self.faulted
+
+class SFOPChain:
+    def __init__(self, base):
+        self.base = base
+        self.chain_len = 0
+        self.last_rip = 0
+
+    def add_gadget(self, offset):
+        self.last_rip = self.base + offset
+        self.chain_len += 1
+        return self.last_rip
+
+    def finish(self):
+        result = self.last_rip + self.chain_len
+        return result
+
+frame = SignalFrame(4196352, 3221225472)
+chain = SFOPChain(4198400)
+g1 = chain.add_gadget(64)
+frame.install_handler(g1)
+frame.trigger_fault(g1)
+g2 = chain.add_gadget(128)
+frame.install_handler(g2)
+frame.trigger_fault(g2)
+g3 = chain.add_gadget(256)
+frame.install_handler(g3)
+frame.trigger_fault(g3)
+hijacked = chain.finish()
+print(hijacked)
+`,
+    badAsm: {
+      patterns: ['movl', 'addl'],
+      description: 'movl writes attacker-controlled gadget addresses into signal frame fields on the stack (saved_rip, saved_rdi); addl computes successive chain offsets without integrity checks — CET\'s ENDBR validation is bypassed because the kernel\'s signal dispatch path is a legitimate indirect branch target, so forged saved_rip values are never checked against the shadow stack',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
