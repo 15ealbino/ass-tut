@@ -59,6 +59,12 @@ export interface LineMapping {
   // a runtime × runtime product ("mul-overflow") or an in-place `*=` accumulator
   // inside a loop ("mul-accumulate"). Empty when nothing fires.
   overflow_hints?: OverflowHint[]
+  // Division-by-zero risk hints: source-level notes for this line whose
+  // divide/remainder lowers to a single `idiv` that faults on a zero divisor —
+  // a constant zero ("div-zero-const", a guaranteed #DE/SIGFPE crash) or a
+  // runtime divisor that may reach zero ("div-by-runtime", CWE-369). Empty when
+  // nothing fires. The crash-lens complement to strength_hints' "div-var".
+  divzero_hints?: DivZeroHint[]
   // Branch-sense map: how this line's conditional jumps split by sense
   // (signed / unsigned / equality / unconditional / other). Only nonzero senses
   // are present. The signed-vs-unsigned split is the comparison-safety signal.
@@ -141,6 +147,29 @@ export interface OverflowSummary {
   // omitted); risks lists every flagged line, ordered by (py_line, kind).
   risk_totals: Record<string, number>
   risks: OverflowSummaryEntry[]
+}
+
+export interface DivZeroHint {
+  // "div-zero-const" | "div-by-runtime" — a stable label for grouping / marking.
+  kind: string
+  // Plain-English note tying the Python divide/remainder to the single `idiv`
+  // it becomes and the CPU divide-error (#DE → SIGFPE) that idiv takes on a zero
+  // divisor — a hard crash where Python raises a catchable ZeroDivisionError.
+  message: string
+}
+
+export interface DivZeroSummaryEntry {
+  py_line: number
+  kind: string
+  message: string
+}
+
+export interface DivZeroSummary {
+  // Program-wide division-by-zero risk hints. risk_totals maps each kind to the
+  // number of lines carrying it (ordered div-zero-const, div-by-runtime; zeros
+  // omitted); risks lists every flagged line, ordered by (py_line, kind).
+  risk_totals: Record<string, number>
+  risks: DivZeroSummaryEntry[]
 }
 
 export interface Branch {
@@ -307,6 +336,9 @@ export interface CompileResponse {
   // Source-level integer-overflow risk hints (transpile pipeline); null/absent
   // for pyghidra (no per-line Python→asm mapping to hang hints off).
   overflow_summary?: OverflowSummary | null
+  // Source-level division-by-zero risk hints (transpile pipeline); null/absent
+  // for pyghidra (no per-line Python→asm mapping to hang hints off).
+  divzero_summary?: DivZeroSummary | null
   // Construct map (transpile pipeline); null/absent for pyghidra.
   construct_summary?: ConstructSummary | null
 }

@@ -19,6 +19,7 @@ from app.loops import analyze_loops
 from app.constructs import analyze_constructs
 from app.strength import analyze_strength
 from app.overflow import analyze_overflow
+from app.divzero import analyze_divzero
 from app.cycle_cost import analyze_cycles
 from app.transpiler import TranspileError, build_line_map, transpile
 
@@ -1141,6 +1142,13 @@ async def compile_python(python_source: str) -> dict:
     # (the factorial/power pattern). Keyed off the Python source (not the asm),
     # the correctness/security complement to the strength pass's cost lens.
     overflow_summary = analyze_overflow(line_map, python_source)
+    # Source-level division-by-zero risk hints: flag each Python line whose
+    # divide/remainder lowers to a faulting `idiv` — a constant-zero divisor
+    # (a guaranteed #DE/SIGFPE crash) or a runtime divisor that may reach zero
+    # (CWE-369, a one-instruction denial of service). The crash-lens complement
+    # to the strength pass's cost-lens view of the same idiv. Keyed off the
+    # Python source (not the asm), like the strength and overflow passes.
+    divzero_summary = analyze_divzero(line_map, python_source)
     # Classify each mapped Python line by construct kind (assign / for / if /
     # def / return / …) — the near-end-of-pipeline complement to the asm-scan
     # passes. Keyed off the Python AST (no asm needed); names the statement each
@@ -1168,5 +1176,6 @@ async def compile_python(python_source: str) -> dict:
         "asm_glossary": asm_glossary,
         "strength_summary": strength_summary,
         "overflow_summary": overflow_summary,
+        "divzero_summary": divzero_summary,
         "construct_summary": construct_summary,
     }

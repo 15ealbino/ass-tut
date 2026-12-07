@@ -34,6 +34,19 @@ class OverflowHint(BaseModel):
     message: str
 
 
+class DivZeroHint(BaseModel):
+    # One division-by-zero risk hint for a Python line.
+    #   kind    — stable label: "div-zero-const" (a constant zero divisor → a
+    #             guaranteed fault) or "div-by-runtime" (a runtime divisor that
+    #             may reach zero).
+    #   message — plain-English note tying the Python divide/remainder to the
+    #             single `idiv` it becomes, and the CPU divide-error (#DE →
+    #             SIGFPE) that `idiv` takes on a zero divisor — a hard crash where
+    #             Python would raise a catchable ZeroDivisionError (CWE-369).
+    kind: str
+    message: str
+
+
 class Branch(BaseModel):
     # One branch instruction as it appears on a single Python line's asm.
     #   mnemonic     — lowercased opcode with any size suffix (e.g. "jle", "jmp")
@@ -94,6 +107,14 @@ class LineMapping(BaseModel):
     # flagged multiplication, and empty for the pyghidra pipeline, which computes
     # no per-line hints.
     overflow_hints: List[OverflowHint] = Field(default_factory=list)
+    # Division-by-zero risk hints: source-level notes for this Python line whose
+    # divide/remainder lowers to a single `idiv` that faults on a zero divisor —
+    # a constant zero ("div-zero-const", a guaranteed #DE/SIGFPE crash) or a
+    # runtime divisor that may reach zero ("div-by-runtime", CWE-369). Empty when
+    # the line has no flagged division, and empty for the pyghidra pipeline, which
+    # computes no per-line hints. (The crash-lens complement to strength_hints'
+    # "div-var", which describes the same idiv through the cost lens.)
+    divzero_hints: List[DivZeroHint] = Field(default_factory=list)
     # Branch-sense map: how this line's conditional jumps split by sense
     # ("signed", "unsigned", "equality", "unconditional", "other") — the
     # signed-vs-unsigned distinction that decides whether a comparison is safe.
@@ -224,6 +245,23 @@ class OverflowSummary(BaseModel):
     #   risks       — every flagged line, ordered by (py_line, kind).
     risk_totals: Dict[str, int] = Field(default_factory=dict)
     risks: List[OverflowRiskEntry] = Field(default_factory=list)
+
+
+class DivZeroRiskEntry(BaseModel):
+    # One flagged Python line in the program-wide division-by-zero summary.
+    py_line: int
+    kind: str
+    message: str
+
+
+class DivZeroSummary(BaseModel):
+    # Program-wide division-by-zero risk hints.
+    #   risk_totals — each risk kind mapped to the number of lines carrying it,
+    #                 ordered by kind (div-zero-const, div-by-runtime); zeros
+    #                 omitted.
+    #   risks       — every flagged line, ordered by (py_line, kind).
+    risk_totals: Dict[str, int] = Field(default_factory=dict)
+    risks: List[DivZeroRiskEntry] = Field(default_factory=list)
 
 
 class BranchSenseSummary(BaseModel):
@@ -409,6 +447,9 @@ class CompileResponse(BaseModel):
     # Source-level integer-overflow risk hints for the transpile pipeline; None
     # for pyghidra (no per-line Python→asm mapping to hang hints off).
     overflow_summary: Optional[OverflowSummary] = None
+    # Source-level division-by-zero risk hints for the transpile pipeline; None
+    # for pyghidra (no per-line Python→asm mapping to hang hints off).
+    divzero_summary: Optional[DivZeroSummary] = None
     # Construct map for the transpile pipeline; None for pyghidra (no per-line
     # Python→asm mapping to classify).
     construct_summary: Optional[ConstructSummary] = None
