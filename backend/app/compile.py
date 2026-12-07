@@ -12,6 +12,7 @@ from functools import partial
 from typing import Dict, List, Set, Tuple
 
 from app.addressing import analyze_addressing
+from app.immediates import analyze_immediates
 from app.asm_glossary import build_asm_glossary
 from app.flags import analyze_flag_effects
 from app.loops import analyze_loops
@@ -1121,6 +1122,11 @@ async def compile_python(python_source: str) -> dict:
     # name the jump but not where the flags it reads were set. Independent of the
     # passes above; runs over the same already-mapped display asm.
     flag_summary = analyze_flag_effects(line_map, asm_lines)
+    # Surface the actual immediate constants ($5, $10, $0) each Python line's asm
+    # embeds — the most concrete Python literal -> machine-code operand trace.
+    # Complements the addressing map (which only counts that an operand IS an
+    # immediate) by showing WHICH value it is. Independent of the passes above.
+    immediate_summary = analyze_immediates(line_map, asm_lines)
     # Plain-English glossary of the distinct mnemonics actually emitted.
     asm_glossary = build_asm_glossary(asm_lines)
     # Source-level arithmetic strength hints: annotate each Python line whose
@@ -1158,6 +1164,7 @@ async def compile_python(python_source: str) -> dict:
         "loop_summary": loop_summary,
         "addressing_summary": addressing_summary,
         "flag_summary": flag_summary,
+        "immediate_summary": immediate_summary,
         "asm_glossary": asm_glossary,
         "strength_summary": strength_summary,
         "overflow_summary": overflow_summary,
