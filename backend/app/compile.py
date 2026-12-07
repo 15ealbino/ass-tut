@@ -15,6 +15,7 @@ from app.addressing import analyze_addressing
 from app.asm_glossary import build_asm_glossary
 from app.flags import analyze_flag_effects
 from app.loops import analyze_loops
+from app.constructs import analyze_constructs
 from app.strength import analyze_strength
 from app.overflow import analyze_overflow
 from app.cycle_cost import analyze_cycles
@@ -1134,6 +1135,11 @@ async def compile_python(python_source: str) -> dict:
     # (the factorial/power pattern). Keyed off the Python source (not the asm),
     # the correctness/security complement to the strength pass's cost lens.
     overflow_summary = analyze_overflow(line_map, python_source)
+    # Classify each mapped Python line by construct kind (assign / for / if /
+    # def / return / …) — the near-end-of-pipeline complement to the asm-scan
+    # passes. Keyed off the Python AST (no asm needed); names the statement each
+    # line is, and the frontend pairs that kind with the asm shape it lowers to.
+    construct_summary = analyze_constructs(line_map, python_source)
 
     return {
         "python_lines": lines,
@@ -1155,4 +1161,5 @@ async def compile_python(python_source: str) -> dict:
         "asm_glossary": asm_glossary,
         "strength_summary": strength_summary,
         "overflow_summary": overflow_summary,
+        "construct_summary": construct_summary,
     }

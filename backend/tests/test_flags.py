@@ -235,7 +235,7 @@ async def test_compile_comparison_produces_setcmp_and_use(client):
 async def test_compile_flag_totals_equal_sum_of_lines(client):
     # Invariant end-to-end: the program totals are exactly the sum of the per-line
     # flag counts.
-    code = "a = 3\nb = 4\nif a < b:\n    c = a + b\nelse:\n    c = a - b\n"
+    code = "a = 3\nb = 4\nc = 0\nif a < b:\n    c = a + b\nelse:\n    c = a - b\n"
     r = await client.post("/compile", json={"code": code})
     assert r.status_code == 200
     body = r.json()
