@@ -16114,6 +16114,85 @@ print(hijacked)
       description: 'movl writes attacker-controlled gadget addresses into signal frame fields on the stack (saved_rip, saved_rdi); addl computes successive chain offsets without integrity checks — CET\'s ENDBR validation is bypassed because the kernel\'s signal dispatch path is a legitimate indirect branch target, so forged saved_rip values are never checked against the shadow stack',
     },
   },
+  {
+    id: 'nfs-session-oob',
+    name: 'NFS SESSION SLOT OOB WRITE',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'NFS client negotiates minimal reply cache size, slot allocated with zero-length buffer, reply serialization writes 80+ bytes past the end into adjacent slab memory.',
+    explanation:
+      'CVE-2026-99362 (CVSS 9.8) is an unauthenticated out-of-bounds write in the Linux kernel\'s NFSv4.1 server ' +
+      '(nfsd). During session establishment, the client negotiates ca_maxresponsesize_cached — the maximum cached ' +
+      'reply size per session slot. A malicious client sets this to NFSD_MIN_HDR_SEQ_SZ (the protocol-mandated ' +
+      'minimum), causing nfsd4_alloc_slot() to allocate each slot\'s sl_data[] reply buffer with zero usable bytes. ' +
+      'When a SEQUENCE operation completes, nfsd4_sequence_done() serializes the full reply into sl_data for the ' +
+      'reply cache — but the reply header alone is roughly 80 bytes, vastly exceeding the zero-byte allocation. ' +
+      'The write spills into adjacent SLUB slab objects, corrupting neighboring kernel data structures. KASAN ' +
+      'reports confirm a write of size 80 at a slab-out-of-bounds address reached via nfsd4_sequence_done(). ' +
+      'Because NFSv4.1 operates over TCP and AUTH_SYS requires no cryptographic credential, a remote attacker on ' +
+      'the network can trigger the corruption by mounting an NFS export and issuing SEQUENCE operations with the ' +
+      'crafted ca_maxresponsesize_cached value — no authentication or user interaction required. ' +
+      'The fix (upstream commit 35ff1a7a7e38, "nfsd: preflight SEQUENCE replies before accepting a slot") validates ' +
+      'the reply size against the slot\'s allocated buffer before accepting the sequence ID, rejecting operations ' +
+      'that would overflow. Related CVEs in the same session-slot code include CVE-2026-99366 (concurrent slot ' +
+      'replay) and CVE-2026-89689 (slot use-after-free during resize). The bug affected every kernel with NFSv4.1 ' +
+      'server support and was fixed in stable releases 7.3.2 and 5.10.275. ' +
+      'In the assembly, movl stores the client-negotiated cache_size into the slot struct; write_reply\'s addl ' +
+      'accumulates hdr + payload + status (100 total) but cmpl checks total > cache_size only to flag the overflow ' +
+      '— no bounds clamp prevents the subsequent movl from writing reply data past the zero-length sl_data buffer, ' +
+      'corrupting the adjacent slab object (0xDEADBEEF) in kernel heap memory.',
+    code:
+`# CVE pattern: NFS reply cache slot too small — reply overruns sl_data[]
+class SessionSlot:
+    def __init__(self, slot_id, cache_size):
+        self.slot_id = slot_id
+        self.cache_size = cache_size
+        self.data0 = 0
+        self.data1 = 0
+        self.overflow = 0
+        self.seqid = 0
+
+    def accept_seq(self, seq):
+        self.seqid = seq
+        return self.seqid
+
+    def write_reply(self, hdr, payload, status):
+        self.data0 = hdr
+        self.data1 = payload
+        total = hdr + payload + status
+        if total > self.cache_size:
+            self.overflow = total - self.cache_size
+        return total
+
+class NfsdServer:
+    def __init__(self, max_cached):
+        self.max_cached = max_cached
+        self.slab_next = 3735928559
+        self.alloc_count = 0
+
+    def alloc_slot(self, slot_id):
+        slot = SessionSlot(slot_id, self.max_cached)
+        self.alloc_count += 1
+        return slot
+
+    def sequence_done(self, slot):
+        result = slot.data0 + slot.data1 + slot.overflow
+        if slot.overflow > 0:
+            result += self.slab_next
+        return result
+
+server = NfsdServer(8)
+slot = server.alloc_slot(0)
+slot.accept_seq(1)
+reply = slot.write_reply(40, 40, 20)
+leaked = server.sequence_done(slot)
+print(leaked)
+`,
+    badAsm: {
+      patterns: ['addl', 'cmpl', 'movl'],
+      description: 'movl stores the client-negotiated cache_size (8) into the slot struct; addl in write_reply accumulates hdr + payload + status (100 total) but cmpl checks total > cache_size only to flag the overflow — no bounds clamp prevents movl from writing reply data past the zero-length sl_data buffer, corrupting the adjacent slab object (0xDEADBEEF) in kernel heap memory',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
