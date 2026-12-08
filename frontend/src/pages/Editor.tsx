@@ -16287,6 +16287,79 @@ print(leaked)
       description: 'movl stores the client-negotiated cache_size (8) into the slot struct; addl in write_reply accumulates hdr + payload + status (100 total) but cmpl checks total > cache_size only to flag the overflow — no bounds clamp prevents movl from writing reply data past the zero-length sl_data buffer, corrupting the adjacent slab object (0xDEADBEEF) in kernel heap memory',
     },
   },
+  {
+    id: 'tontou-spectre-bypass',
+    name: 'TONTOU SPECTRE V2 BYPASS',
+    severity: 'CRITICAL',
+    category: 'Information Disclosure',
+    description: 'Timer interrupt re-poisons the branch predictor after Spectre v2 mitigation neutralizes it, leaking kernel memory via speculative execution.',
+    explanation:
+      'TONTOU (Time-of-Neutralization to Time-of-Use) is a 2026 attack from MIT CSAIL (presented at Black Hat USA ' +
+      'and USENIX Security 2026, AMD advisory AMD-SB-7061) that defeats the two primary Spectre v2 defenses — ' +
+      'Intel eIBRS and AMD Safe RET — which are enabled by default in modern Linux kernels. The vulnerability ' +
+      'exploits a race condition in CPU branch-prediction mitigations: when execution enters the kernel, the ' +
+      'hardware correctly neutralizes poisoned branch predictor entries. However, if a timer interrupt fires in ' +
+      'the narrow window between neutralization and use, the interrupt handler\'s return path re-trains the ' +
+      'predictor with attacker-controlled targets. When the interrupted kernel code resumes, it speculatively ' +
+      'follows the re-poisoned prediction and loads kernel secrets into the cache. The attacker then measures ' +
+      'cache line access times via Flush+Reload to extract the leaked bytes. On AMD Zen 2 running Linux 6.14, ' +
+      'the attack leaked /etc/shadow password hashes at 5.47 bytes/second. Affected processors include Intel ' +
+      'Cascade Lake, Arrow Lake, and AMD Zen 2 through Zen 4. ' +
+      'In the assembly, callq uses the branch predictor\'s cached target — after apply_eibrs zeroes it, the ' +
+      'simulated timer interrupt movl stores the attacker gadget address back; the subsequent cmpl in ' +
+      'speculative_load checks poisoned > 0 and the speculative movl reads the secret from kernel memory ' +
+      'into the cache line.',
+    code:
+`# CVE pattern: TONTOU — timer IRQ re-poisons predictor after Spectre v2 mitigation
+class BranchPredictor:
+    def __init__(self):
+        self.target = 0
+        self.poisoned = 0
+        self.mitigated = 0
+
+    def train(self, gadget_addr):
+        self.target = gadget_addr
+        self.poisoned = 1
+        return self.target
+
+    def apply_eibrs(self):
+        self.mitigated = 1
+        self.poisoned = 0
+        self.target = 0
+        return self.mitigated
+
+class KernelCtx:
+    def __init__(self):
+        self.secret = 3735928559
+        self.cache_hit = 0
+        self.leaked = 0
+
+    def speculative_load(self, pred):
+        if pred.poisoned > 0:
+            self.cache_hit = self.secret
+            self.leaked = self.cache_hit
+        return self.leaked
+
+    def flush_reload(self):
+        result = self.cache_hit
+        self.cache_hit = 0
+        return result
+
+bp = BranchPredictor()
+kern = KernelCtx()
+bp.train(4096)
+bp.apply_eibrs()
+bp.poisoned = 1
+bp.target = 4096
+kern.speculative_load(bp)
+measured = kern.flush_reload()
+print(measured)
+`,
+    badAsm: {
+      patterns: ['callq', 'movl', 'cmpl'],
+      description: 'callq dispatches through the branch predictor\'s cached target; after apply_eibrs zeroes it via movl, the timer interrupt\'s movl re-stores the attacker gadget address; cmpl in speculative_load checks the poisoned flag and the speculative movl reads the kernel secret into the cache, leaking it via Flush+Reload timing',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
