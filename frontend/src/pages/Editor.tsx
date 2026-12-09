@@ -16360,6 +16360,87 @@ print(measured)
       description: 'callq dispatches through the branch predictor\'s cached target; after apply_eibrs zeroes it via movl, the timer interrupt\'s movl re-stores the attacker gadget address; cmpl in speculative_load checks the poisoned flag and the speculative movl reads the kernel secret into the cache, leaking it via Flush+Reload timing',
     },
   },
+  {
+    id: 'house-of-lore',
+    name: 'HOUSE OF LORE',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'Corrupted smallbin bk pointer tricks malloc into returning a chunk at an attacker-chosen address, yielding an arbitrary write primitive.',
+    explanation:
+      'House of Lore is a classic glibc heap exploitation technique targeting the smallbin doubly-linked list. ' +
+      'When a small chunk (≤512 bytes on 64-bit) is freed, it enters the unsorted bin and is later sorted into ' +
+      'the appropriate smallbin. The allocator maintains a doubly-linked list: each free chunk has an fd (forward) ' +
+      'pointer to the next free chunk and a bk (backward) pointer to the previous one. When malloc() services a ' +
+      'request from a smallbin, it removes the last chunk (following bk from the bin head), sets the bin\'s bk to ' +
+      'the victim chunk\'s bk, and returns the victim. If the attacker corrupts the victim chunk\'s bk pointer — via ' +
+      'a heap overflow, use-after-free, or other write primitive — the next smallbin allocation returns a chunk at ' +
+      'the attacker-specified address. The attacker must also satisfy glibc\'s "malloc(): smallbin double linked list ' +
+      'corrupted" check: the fake chunk\'s bk->fd must point back to the fake chunk itself. Once this constraint is ' +
+      'met, malloc() returns a pointer into attacker-controlled memory — typically targeting the stack (overwriting a ' +
+      'saved return address), GOT entries, or __malloc_hook/__free_hook function pointers (pre-glibc 2.34). ' +
+      'The technique was first described by Phantasmal Phantasmagoria in "The Malloc Maleficarum" (2005) and remains ' +
+      'a staple of CTF binary exploitation. Shellphish\'s how2heap repository demonstrates working exploits against ' +
+      'glibc 2.23 through 2.35. While glibc 2.32+ added safe-linking to tcache and fastbins, smallbin corruption ' +
+      'remained viable until glibc 2.36 introduced hardened smallbin unlinking. ' +
+      'In the assembly, movl stores the legitimate bk pointer during free; the attacker\'s movl overwrites it with ' +
+      'a fake chunk address; malloc\'s cmpl checks the doubly-linked list integrity but the fake chunk satisfies ' +
+      'the check — addl in write_through_fake sums the attacker\'s payload at the fake address, simulating the ' +
+      'arbitrary write that overwrites __malloc_hook or a saved return address.',
+    code:
+`# CVE pattern: smallbin bk corruption — malloc returns attacker-chosen address
+class SmallbinChunk:
+    def __init__(self, size, data):
+        self.size = size
+        self.data = data
+        self.fd = 0
+        self.bk = 0
+        self.freed = 0
+
+    def free_chunk(self, bin_head):
+        self.freed = 1
+        self.fd = bin_head
+        self.bk = bin_head
+        return self.freed
+
+class FakeChunk:
+    def __init__(self, target_addr):
+        self.size = 48
+        self.data = 0
+        self.fd = 0
+        self.bk = target_addr
+        self.crafted = 1
+
+    def write_through_fake(self, payload):
+        self.data = payload
+        return self.data
+
+class Allocator:
+    def __init__(self, bin_addr):
+        self.bin_addr = bin_addr
+        self.last_alloc = 0
+        self.corrupted = 0
+
+    def smallbin_alloc(self, chunk):
+        self.last_alloc = chunk.bk
+        self.corrupted = 1
+        return self.last_alloc
+
+victim = SmallbinChunk(48, 100)
+victim.free_chunk(4196352)
+fake = FakeChunk(4217856)
+fake.fd = 4196352
+victim.bk = 4217856
+alloc = Allocator(4196352)
+alloc.smallbin_alloc(victim)
+fake.write_through_fake(3735928559)
+result = fake.data + alloc.last_alloc
+print(result)
+`,
+    badAsm: {
+      patterns: ['movl', 'cmpl', 'addl'],
+      description: 'movl stores the legitimate bk pointer during free_chunk; the attacker\'s movl overwrites victim.bk with the fake chunk address; smallbin_alloc\'s movl follows the corrupted bk and returns the fake address as last_alloc — addl in write_through_fake writes the attacker payload (0xDEADBEEF) through the fake chunk, simulating an arbitrary write to __malloc_hook or a saved return address',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
