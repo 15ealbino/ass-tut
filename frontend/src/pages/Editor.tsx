@@ -16441,6 +16441,76 @@ print(result)
       description: 'movl stores the legitimate bk pointer during free_chunk; the attacker\'s movl overwrites victim.bk with the fake chunk address; smallbin_alloc\'s movl follows the corrupted bk and returns the fake address as last_alloc — addl in write_through_fake writes the attacker payload (0xDEADBEEF) through the fake chunk, simulating an arbitrary write to __malloc_hook or a saved return address',
     },
   },
+  {
+    id: 'sched-queue-leak',
+    name: 'SCHEDULER QUEUE LEAK',
+    severity: 'CRITICAL',
+    category: 'Information Disclosure',
+    description: 'Sibling SMT thread infers secret data by measuring contention on shared CPU scheduler queues, leaking cryptographic keys without cache timing.',
+    explanation:
+      'Scheduler queue side channels (CWE-203 / CWE-1300) exploit microarchitectural resource sharing between ' +
+      'simultaneous multithreading (SMT) sibling threads. Modern superscalar CPUs split execution among multiple ' +
+      'ports (ALU, AGU, FP/SIMD), each fed by per-port scheduler queues. When both sibling threads issue operations ' +
+      'targeting the same execution port, they contend for queue slots — the attacker\'s operation takes measurably ' +
+      'longer when the victim\'s secret-dependent code occupies the same port. Unlike cache-based side channels, ' +
+      'scheduler contention is not mitigated by cache partitioning, flushing, or constant-time memory access patterns. ' +
+      'SQUIP (CVE-2021-46778) demonstrated that AMD Zen 1–3 CPUs expose per-port contention to sibling threads, ' +
+      'enabling RSA key recovery by observing which ALU port the victim\'s modular exponentiation loop uses for each ' +
+      'secret bit. ZENeath (MICRO 2026, AMD bulletin AMD-SB-7051) extended the attack to Zen 4–5, building a full ' +
+      'covert channel via dispatch-stage timing that bypasses all deployed Spectre and MDS mitigations. ' +
+      'CVE-2026-18448 (AMD-SB-7072) tracks AGESA firmware mitigations for transient scheduler contention. Intel CPUs ' +
+      'with shared schedulers (Hyper-Threading on Alder Lake P-cores) are similarly vulnerable to PortSmash ' +
+      '(CVE-2018-5407), which recovered P-384 ECDSA keys from OpenSSL. The only effective defense is disabling SMT ' +
+      'entirely or ensuring all cryptographic code uses constant-time, constant-port execution paths. ' +
+      'In the assembly, the victim\'s imull performs a secret-dependent multiply occupying the shared ALU port; the ' +
+      'attacker\'s imull on the sibling thread experiences higher latency due to port contention — the timing delta ' +
+      'measured by the subsequent cmpl reveals whether the victim executed the multiply branch, leaking one secret bit.',
+    code:
+`# CVE pattern: SMT scheduler queue contention leaks secret execution path
+class VictimThread:
+    def __init__(self, key_byte):
+        self.key_byte = key_byte
+        self.accumulator = 0
+        self.rounds = 0
+
+    def crypto_round(self):
+        if self.key_byte > 128:
+            self.accumulator = self.key_byte * self.key_byte
+        else:
+            self.accumulator = self.key_byte + 1
+        self.rounds += 1
+        return self.accumulator
+
+class AttackerThread:
+    def __init__(self, baseline):
+        self.baseline = baseline
+        self.measured = 0
+        self.delta = 0
+        self.leaked_bit = 0
+
+    def probe_port(self, contention):
+        self.measured = contention * 3
+        self.delta = self.measured - self.baseline
+        return self.delta
+
+    def extract_bit(self, threshold):
+        if self.delta > threshold:
+            self.leaked_bit = 1
+        return self.leaked_bit
+
+victim = VictimThread(202)
+victim.crypto_round()
+spy = AttackerThread(100)
+spy.probe_port(victim.accumulator)
+spy.extract_bit(500)
+result = spy.leaked_bit + spy.delta
+print(result)
+`,
+    badAsm: {
+      patterns: ['imull', 'cmpl'],
+      description: 'imull in crypto_round performs a secret-dependent multiply that occupies the shared ALU scheduler queue; the attacker\'s imull in probe_port contends for the same execution port — cmpl in extract_bit compares the timing delta against a threshold, revealing whether the victim\'s secret key byte triggered the multiply path and leaking one bit per measurement without any cache access',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
