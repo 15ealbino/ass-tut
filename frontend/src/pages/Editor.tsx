@@ -16511,6 +16511,65 @@ print(result)
       description: 'imull in crypto_round performs a secret-dependent multiply that occupies the shared ALU scheduler queue; the attacker\'s imull in probe_port contends for the same execution port — cmpl in extract_bit compares the timing delta against a threshold, revealing whether the victim\'s secret key byte triggered the multiply path and leaking one bit per measurement without any cache access',
     },
   },
+  {
+    id: 'afd-sock-uaf',
+    name: 'SOCKET DRIVER USE-AFTER-FREE',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'Concurrent socket operations race past a missing lock, freeing shared kernel state while another thread still references it.',
+    explanation:
+      'Kernel socket drivers manage per-connection state structures (buffers, file descriptors, reference counts) ' +
+      'shared across threads. When a close IOCTL and a receive IOCTL execute concurrently on the same socket, ' +
+      'the close path decrements the reference count and frees the socket buffer, but the receive path \u2014 already past ' +
+      'its own reference check \u2014 still holds a stale pointer to the now-freed structure. The freed memory is reclaimed ' +
+      'by the kernel slab allocator; an attacker who triggers a controlled allocation (via heap spray or slab ' +
+      'grooming) can fill the freed slot with crafted data. When the stale receive path reads from the corrupted ' +
+      'structure, it treats attacker-controlled bytes as function pointers or buffer addresses. ' +
+      'CVE-2026-68820 is a critical use-after-free in Windows AFD.sys (Ancillary Function Driver for WinSock) caused ' +
+      'by exactly this race: improper synchronization between concurrent socket operations allowed the Lazarus Group ' +
+      'to escalate from user-mode to SYSTEM privileges, loading their FudModule rootkit to disable EDR visibility. ' +
+      'The attack was part of Operation Dream Job, targeting defense contractors via fake recruiter outreach. ' +
+      'Microsoft patched it in August 2026 Patch Tuesday; it was the third Windows kernel zero-day Lazarus burned ' +
+      'to deploy FudModule since February 2024. Similar socket-layer UAFs include CVE-2021-22555 (Linux Netfilter ' +
+      'setsockopt) and CVE-2023-3090 (Linux ipvlan). ' +
+      'In the assembly, movl zeroes the buffer fields (simulating free), but subsequent movl and addl still read from ' +
+      'the same stack offsets \u2014 the stale pointer dereference that gives the attacker control over execution flow.',
+    code:
+`# CVE pattern: socket close races with recv \u2014 stale pointer to freed state (CVE-2026-68820)
+class SockBuf:
+    def __init__(self, fd):
+        self.fd = fd
+        self.refcount = 1
+        self.recv_buf = 4096
+        self.send_buf = 2048
+        self.flags = 0
+        self.freed = 0
+
+    def release(self):
+        self.refcount -= 1
+        if self.refcount == 0:
+            self.recv_buf = 0
+            self.send_buf = 0
+            self.fd = -1
+            self.freed = 1
+        return self.freed
+
+    def recv_path(self):
+        result = self.recv_buf + self.send_buf
+        self.flags += 1
+        return result
+
+sock = SockBuf(7)
+sock.release()
+stale = sock.recv_path()
+attacker_data = stale + sock.freed
+print(attacker_data)
+`,
+    badAsm: {
+      patterns: ['movl', 'addl'],
+      description: 'movl zeroes recv_buf and send_buf fields during release (simulating free), but subsequent movl and addl in recv_path read from the same stack offsets \u2014 the kernel\u2019s stale pointer dereference reads attacker-controlled data sprayed into the freed slab slot, enabling a write-what-where primitive for SYSTEM escalation',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
