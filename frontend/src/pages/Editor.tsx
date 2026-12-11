@@ -268,6 +268,34 @@ function formatOverflowTotals(totals?: Record<string, number>): string {
     .join(' · ')
 }
 
+// ─── Division-by-zero risk presentation ────────────────────────────────────
+// Backend flags a divide/remainder that lowers to a single `idiv` which faults
+// on a zero divisor: a constant zero (div-zero-const, a guaranteed crash) or a
+// runtime divisor that may reach zero (div-by-runtime, CWE-369). Where Python
+// raises a catchable ZeroDivisionError, the emitted C `idiv` takes a CPU
+// divide-error (#DE) → SIGFPE and the process dies. The marker is the compact
+// glyph shown next to a flagged line in the TRACE legend; the label names the
+// kind in tooltips. Order matches the backend's stable kind order.
+const DIVZERO_ORDER = ['div-zero-const', 'div-by-runtime'] as const
+const DIVZERO_MARKER: Record<string, string> = {
+  'div-zero-const': '⊘', // constant /0 — a guaranteed SIGFPE
+  'div-by-runtime': '÷0?', // runtime divisor — may be zero
+}
+const DIVZERO_LABEL: Record<string, string> = {
+  'div-zero-const': 'constant /0 → guaranteed #DE/SIGFPE crash',
+  'div-by-runtime': 'runtime divisor → SIGFPE if ever zero (CWE-369)',
+}
+
+// Render a risk-count map as "runtime divisor → SIGFPE if ever zero 2 · ..." in
+// the stable DIVZERO_ORDER, skipping kinds the backend already omitted.
+function formatDivZeroTotals(totals?: Record<string, number>): string {
+  if (!totals) return ''
+  return DIVZERO_ORDER
+    .filter(k => (totals[k] ?? 0) > 0)
+    .map(k => `${DIVZERO_LABEL[k] ?? k} ${totals[k]}`)
+    .join(' · ')
+}
+
 // ─── Vulnerability catalogue ───────────────────────────────────────────────
 
 interface Vuln {
@@ -17370,6 +17398,26 @@ export default function EditorPage() {
               OVERFLOW:: {result.overflow_summary.risks.length}
             </span>
           )}
+          {result.divzero_summary?.risk_totals && formatDivZeroTotals(result.divzero_summary.risk_totals) && (
+            <span
+              title={`Division-by-zero risks — a divide/remainder that lowers to a single idiv which faults on a zero divisor: ${formatDivZeroTotals(result.divzero_summary.risk_totals)}. Python's // and % raise a catchable ZeroDivisionError, but the emitted C int divide is an idiv, and idiv by zero is a CPU divide-error (#DE) the kernel turns into SIGFPE — the process crashes with nothing to catch (CWE-369, a one-instruction denial of service). Click a flagged line below to see the idiv it becomes.`}
+              style={{
+                fontSize: 9,
+                fontWeight: 700,
+                color: 'var(--text-muted)',
+                border: '1px solid var(--border-mid)',
+                borderRadius: 2,
+                padding: '0 6px',
+                letterSpacing: '0.08em',
+                marginRight: 6,
+                whiteSpace: 'nowrap',
+                fontFamily: 'Fira Code, monospace',
+                cursor: 'help',
+              }}
+            >
+              DIV0:: {result.divzero_summary.risks.length}
+            </span>
+          )}
           {result.construct_summary?.construct_totals && formatConstructTotals(result.construct_summary.construct_totals) && (
             <span
               title={`Construct map — the kind of Python statement on each mapped line: ${formatConstructTotals(result.construct_summary.construct_totals)}. Each construct lowers to a recognisable asm shape, so naming it points the eye straight at that shape in the ASM pane: a 'for' becomes a BACKWARD conditional jump (the loop back-edge), an 'if'/'elif' a FORWARD jump around its body (the branch-around), a 'def' a prologue/epilogue (push %ebp … leave; ret), a 'return' loads %eax then returns, a 'break' is an unconditional jump out of the loop. Reading those shapes off a disassembly — loop = backward branch, if/else = forward-around — is a day-one reverse-engineering skill; this chip is the Python-keyword→asm-shape key. Hover a line below for its own shape hint.`}
@@ -17418,6 +17466,10 @@ export default function EditorPage() {
             const overflowTitle = overflow.length
               ? `\n${overflow.map(o => `∞ ${OVERFLOW_LABEL[o.kind] ?? o.kind}: ${o.message}`).join('\n')}`
               : ''
+            const divzero = mapping.divzero_hints ?? []
+            const divzeroTitle = divzero.length
+              ? `\n${divzero.map(d => `⊘ ${DIVZERO_LABEL[d.kind] ?? d.kind}: ${d.message}`).join('\n')}`
+              : ''
             const branchTitle = formatBranchSenses(mapping.branch_sense_counts)
               ? ` — branch: ${formatBranchSenses(mapping.branch_sense_counts)}`
               : ''
@@ -17453,7 +17505,7 @@ export default function EditorPage() {
                   boxShadow: isActive ? `0 0 6px ${mapping.color}55` : 'none',
                   transition: 'all 0.1s',
                 }}
-                title={`Line ${pyLine}: ${line} — ${count} asm instr${formTitle}${cycTitle}${mixTitle}${regsTitle}${memTitle}${addrTitle}${eflagsTitle}${branchTitle}${flagTitle}${hintTitle}${overflowTitle}`}
+                title={`Line ${pyLine}: ${line} — ${count} asm instr${formTitle}${cycTitle}${mixTitle}${regsTitle}${memTitle}${addrTitle}${eflagsTitle}${branchTitle}${flagTitle}${hintTitle}${overflowTitle}${divzeroTitle}`}
               >
                 L{pyLine}: {line.trim().slice(0, 24)}{line.trim().length > 24 ? '…' : ''}
                 {count > 0 && (
@@ -17482,6 +17534,15 @@ export default function EditorPage() {
                     title={OVERFLOW_LABEL[o.kind] ?? o.kind}
                   >
                     {OVERFLOW_MARKER[o.kind] ?? '∞'}
+                  </span>
+                ))}
+                {divzero.map(d => (
+                  <span
+                    key={d.kind}
+                    style={{ color: 'var(--red)', marginLeft: 3, fontWeight: 700 }}
+                    title={DIVZERO_LABEL[d.kind] ?? d.kind}
+                  >
+                    {DIVZERO_MARKER[d.kind] ?? '⊘'}
                   </span>
                 ))}
               </button>
