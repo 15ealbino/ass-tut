@@ -16598,6 +16598,80 @@ print(attacker_data)
       description: 'movl zeroes recv_buf and send_buf fields during release (simulating free), but subsequent movl and addl in recv_path read from the same stack offsets \u2014 the kernel\u2019s stale pointer dereference reads attacker-controlled data sprayed into the freed slab slot, enabling a write-what-where primitive for SYSTEM escalation',
     },
   },
+  {
+    id: 'bpf-reuseport-race',
+    name: 'BPF REUSEPORT USE-AFTER-FREE',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'Race condition in BPF reuseport frees a classic BPF filter program while packet-steering readers still dereference it, enabling local privilege escalation.',
+    explanation:
+      'The Linux kernel allows multiple sockets to share a port via SO_REUSEPORT and attach a classic BPF ' +
+      '(cBPF) program to steer incoming packets to a specific socket in the group. When one socket closes ' +
+      'and triggers setsockopt to detach the program, the kernel frees the sk_filter structure immediately. ' +
+      'However, a concurrent UDP receive path on another CPU may already hold a pointer to that filter and be ' +
+      'mid-execution of its BPF instructions. The freed memory returns to the SLUB allocator; an attacker who ' +
+      'races a controlled slab allocation into the same slot overwrites the BPF instruction buffer with crafted ' +
+      'data. When the stale reader resumes, it executes attacker-controlled BPF bytecode in kernel context, ' +
+      'yielding arbitrary read/write primitives and full root escalation. ' +
+      'CVE-2026-52910 is exactly this flaw: CISA added it to the Known Exploited Vulnerabilities catalog on ' +
+      'December 9, 2026 (federal patch deadline December 12) after CrowdStrike documented LLM-assisted ' +
+      'exploitation attempts in October 2026. The bug scores CVSS 7.8 and bypasses the ' +
+      'kernel.unprivileged_bpf_disabled sysctl because it uses the classic BPF setsockopt path, not the ' +
+      'bpf() syscall. The upstream fix defers freeing via call_rcu so all readers complete before the ' +
+      'structure is reclaimed. Similar reuseport races include CVE-2023-6531 (io_uring file reference race) ' +
+      'and earlier BPF verifier escapes like CVE-2021-3490. ' +
+      'In the assembly, movl zeroes the filter fields during release (simulating kfree), but subsequent movl ' +
+      'and addl in the stale reader still load from the same stack offsets — the freed slab slot that an ' +
+      'attacker fills with fake BPF instructions for kernel-mode code execution.',
+    code:
+`# CVE pattern: BPF reuseport race — freed filter read by concurrent recv (CVE-2026-52910)
+class BpfProg:
+    def __init__(self, filter_id):
+        self.filter_id = filter_id
+        self.insn_count = 8
+        self.refcount = 1
+        self.freed = 0
+
+    def release(self):
+        self.refcount -= 1
+        if self.refcount == 0:
+            self.insn_count = 0
+            self.filter_id = 0
+            self.freed = 1
+        return self.freed
+
+class ReuseportGroup:
+    def __init__(self, port):
+        self.port = port
+        self.sock_count = 2
+        self.prog_id = 0
+        self.active = 1
+
+    def attach_prog(self, prog):
+        self.prog_id = prog.filter_id
+        prog.refcount += 1
+        return self.prog_id
+
+    def detach_and_free(self, prog):
+        self.prog_id = 0
+        result = prog.release()
+        return result
+
+prog = BpfProg(42)
+group = ReuseportGroup(8080)
+group.attach_prog(prog)
+prog.refcount -= 1
+
+group.detach_and_free(prog)
+stale_read = prog.insn_count + prog.filter_id
+escalated = stale_read + prog.freed
+print(escalated)
+`,
+    badAsm: {
+      patterns: ['movl', 'addl'],
+      description: 'movl zeroes insn_count and filter_id during release (simulating kfree of the sk_filter), but subsequent movl and addl in the stale receive path load from the same stack offsets — the freed SLUB slot now holds attacker-sprayed fake BPF bytecode, giving kernel-mode arbitrary read/write for root escalation',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
