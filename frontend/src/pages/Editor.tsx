@@ -16672,6 +16672,83 @@ print(escalated)
       description: 'movl zeroes insn_count and filter_id during release (simulating kfree of the sk_filter), but subsequent movl and addl in the stale receive path load from the same stack offsets — the freed SLUB slot now holds attacker-sprayed fake BPF bytecode, giving kernel-mode arbitrary read/write for root escalation',
     },
   },
+  {
+    id: 'memory-order-race',
+    name: 'MEMORY ORDERING RACE',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'Missing memory barriers on weakly-ordered architectures let one CPU read a stale function pointer while another CPU has already set the ready flag, enabling code execution.',
+    explanation:
+      'On CPUs with weak memory ordering (ARM64, PowerPC, RISC-V), stores by one core can become visible ' +
+      'to another core in a different order than program order. When kernel code sets a function pointer and ' +
+      'then sets a ready flag without a store-release barrier, a second core may observe the flag as true while ' +
+      'still reading the old (zero or stale) function pointer. If the pointer is null, the attacker maps page ' +
+      'zero with shellcode; if stale, it may point into a freed slab the attacker controls. Either way the ' +
+      'kernel dispatches through an attacker-chosen address, yielding arbitrary code execution in ring 0. ' +
+      'CVE-2026-64588 is exactly this pattern: the Linux FUSE io_uring subsystem wrote ring->ready = 1 after ' +
+      'storing fiq->ops without smp_store_release, so a concurrent CPU running fuse_uring_ready() could see ' +
+      'ready == true while fiq->ops still held its pre-initialization value. The upstream fix (commit 46725a00) ' +
+      'added store-release on the write side and load-acquire plus READ_ONCE on the read side. The CVSS vector ' +
+      'is AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H and an unprivileged user can trigger it via a user-namespace ' +
+      'FUSE mount. Related memory-ordering CVEs include CVE-2025-71159 (Btrfs refcount ordering race, missing ' +
+      'barrier after lock removal) and CVE-2021-46921 (epoll atomic_cmpxchg_relaxed allowing a stale ovflist ' +
+      'read). These bugs are invisible in C source yet clearly visible in assembly: the generated movl stores ' +
+      'and loads execute in program order on x86 (which has strong ordering), but on ARM64 the str/ldr pair ' +
+      'requires explicit dmb or stlr/ldar instructions. The absence of those barrier instructions in the ' +
+      'disassembly is the smoking gun.',
+    code:
+`# CVE pattern: Memory ordering race — stale fptr via missing barrier (CVE-2026-64588)
+class FuseRing:
+    def __init__(self):
+        self.ready = 0
+        self.ops_ptr = 0
+        self.queue_id = 0
+        self.dispatched = 0
+
+    def cpu0_store(self, ops_id):
+        self.ops_ptr = ops_id
+        # Missing smp_store_release here
+        self.ready = 1
+        return self.ready
+
+    def cpu1_load(self, visible_ops):
+        if self.ready == 1:
+            # Missing smp_load_acquire: sees stale ops_ptr
+            result = visible_ops
+            self.dispatched += 1
+            return result
+        return 0
+
+class Exploiter:
+    def __init__(self):
+        self.hijacked = 0
+        self.rip_ctrl = 0
+        self.escalated = 0
+
+    def hijack_null_ptr(self, stale_val):
+        if stale_val == 0:
+            self.hijacked = 1
+            self.rip_ctrl = 1
+            self.escalated = self.hijacked + self.rip_ctrl
+        return self.escalated
+
+ring = FuseRing()
+exploit = Exploiter()
+
+ring.cpu0_store(99)
+
+# Weak ordering: CPU 1 sees ready=1 but stale ops_ptr=0
+stale_ptr = 0
+call_result = ring.cpu1_load(stale_ptr)
+escalated = exploit.hijack_null_ptr(call_result)
+total = ring.dispatched + escalated + exploit.rip_ctrl
+print(total)
+`,
+    badAsm: {
+      patterns: ['movl', 'addl'],
+      description: 'movl stores ops_ptr and then ready in program order, but on weakly-ordered architectures the second store (ready) can become globally visible before the first (ops_ptr) — a concurrent movl load on another core reads ready == 1 yet fetches the stale zero from the ops_ptr offset, dispatching through a null or attacker-mapped page for kernel code execution',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
