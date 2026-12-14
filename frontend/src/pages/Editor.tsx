@@ -16749,6 +16749,91 @@ print(total)
       description: 'movl stores ops_ptr and then ready in program order, but on weakly-ordered architectures the second store (ready) can become globally visible before the first (ops_ptr) — a concurrent movl load on another core reads ready == 1 yet fetches the stale zero from the ops_ptr offset, dispatching through a null or attacker-mapped page for kernel code execution',
     },
   },
+  {
+    id: 'wlan-nan-overflow',
+    name: 'WLAN NAN FRAME OVERFLOW',
+    severity: 'CRITICAL',
+    category: 'Code Execution',
+    description: 'Malformed Wi-Fi NAN Service Discovery frame with an oversized attribute length overflows a fixed stack buffer in WLAN firmware, enabling remote code execution over the air.',
+    explanation:
+      'Wi-Fi Neighbor Awareness Networking (NAN / Wi-Fi Aware) lets devices discover services on nearby peers ' +
+      'before establishing a traditional Wi-Fi connection. The NAN Service Discovery Frame carries variable-length ' +
+      'attributes — such as Device Capability Extended — whose length field the receiving firmware must validate ' +
+      'before copying payload bytes into a fixed-size stack buffer. When the firmware blindly trusts the ' +
+      'over-the-air length value and copies more bytes than the buffer can hold, the excess data overwrites the ' +
+      'saved frame pointer and return address on the stack. Because firmware typically runs without ASLR, stack ' +
+      'canaries, or W^X enforcement, an attacker who crafts a single NAN frame with an inflated length field gains ' +
+      'direct control of the program counter on the baseband processor, achieving remote code execution with no ' +
+      'user interaction and no authentication — the victim device only needs to have Wi-Fi Aware scanning enabled. ' +
+      'CVE-2026-25289 (CVSS 9.6, Qualcomm August 2026 bulletin) is exactly this pattern: a stack-based buffer ' +
+      'overflow (CWE-121) in the WLAN firmware NAN Service Discovery attribute parser affects chipsets including ' +
+      'FastConnect 6200 and WSA88xx series. The attacker transmits a crafted NAN frame within radio range; the ' +
+      'firmware memcpy overflows the stack buffer, overwrites the return address, and redirects execution to ' +
+      'attacker-controlled shellcode embedded in the same frame. From the compromised baseband, the attacker can ' +
+      'inject packets, intercept traffic, or pivot into the application processor via shared-memory DMA interfaces. ' +
+      'Similar WLAN stack overflows include CVE-2026-25268 (HT40 channel-switch parsing, CVSS 9.6), CVE-2017-0561 ' +
+      '(Broadcom BCM43xx wl_cfgnan_config_handler stack overflow), and CVE-2020-0069 (MediaTek WLAN command buffer ' +
+      'overflow). These bugs are invisible at the C source level when the length check is simply absent, but the ' +
+      'assembly tells the story: a fixed subl allocates the stack frame, a movl loads the attacker-controlled ' +
+      'length, and the copy loop\'s addl increments past the frame boundary — no cmpl guard limits the iteration.',
+    code:
+`# CVE pattern: NAN frame attribute overflow — stack smash in WLAN firmware (CVE-2026-25289)
+class NanAttribute:
+    def __init__(self, attr_id, length, payload):
+        self.attr_id = attr_id
+        self.length = length
+        self.payload = payload
+
+class StackFrame:
+    def __init__(self):
+        self.buf_size = 64
+        self.written = 0
+        self.saved_fp = 1000
+        self.ret_addr = 2000
+        self.overflow = 0
+
+    def copy_attr(self, attr_len, payload_val):
+        i = 0
+        while i < attr_len:
+            self.written += 1
+            if self.written > self.buf_size:
+                # Overflow: corrupting saved frame pointer and return address
+                self.overflow += 1
+                if self.overflow == 1:
+                    self.saved_fp = payload_val
+                if self.overflow == 2:
+                    self.ret_addr = payload_val
+            i += 1
+        return self.written
+
+class Attacker:
+    def __init__(self):
+        self.shellcode_addr = 3735928559
+        self.rce = 0
+        self.pivoted = 0
+
+    def check_hijack(self, ret_addr):
+        if ret_addr == self.shellcode_addr:
+            self.rce = 1
+            self.pivoted = 1
+        return self.rce
+
+# Malformed NAN Service Discovery frame with inflated length
+malicious_attr = NanAttribute(14, 68, 3735928559)
+
+frame = StackFrame()
+frame.copy_attr(malicious_attr.length, malicious_attr.payload)
+
+attacker = Attacker()
+result = attacker.check_hijack(frame.ret_addr)
+total = frame.overflow + attacker.rce + attacker.pivoted
+print(total)
+`,
+    badAsm: {
+      patterns: ['subl', 'movl', 'addl', 'cmpl'],
+      description: 'subl allocates a fixed 64-byte stack frame for the NAN attribute buffer, but the loop copies attacker-controlled length bytes: movl loads the over-the-air length, addl increments the write offset past the frame boundary with no cmpl guard, and subsequent movl writes overwrite the saved frame pointer and return address — the firmware jumps to the attacker\'s shellcode address on function return',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
