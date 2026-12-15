@@ -16834,6 +16834,84 @@ print(total)
       description: 'subl allocates a fixed 64-byte stack frame for the NAN attribute buffer, but the loop copies attacker-controlled length bytes: movl loads the over-the-air length, addl increments the write offset past the frame boundary with no cmpl guard, and subsequent movl writes overwrite the saved frame pointer and return address — the firmware jumps to the attacker\'s shellcode address on function return',
     },
   },
+  {
+    id: 'ptrace-dumpable-bypass',
+    name: 'PTRACE DUMPABILITY BYPASS',
+    severity: 'CRITICAL',
+    category: 'Code Execution',
+    description: 'Flawed dumpability check in __ptrace_may_access() lets an unprivileged user steal file descriptors from privileged processes via pidfd_getfd, achieving local root.',
+    explanation:
+      'Ptrace dumpability bypass (CWE-863 / CWE-269) exploits a logic flaw in the Linux kernel\'s ' +
+      '__ptrace_may_access() function: when a privileged setuid process (like ssh-keysign or pkexec) drops ' +
+      'credentials, the dumpable flag is set to SUID_DUMP_DISABLE — but the check is skipped when the target\'s ' +
+      'mm struct is NULL during process teardown, or when the credential-transition logic fails to close the ' +
+      'access window between privilege drop and dumpable-flag update. An unprivileged attacker uses pidfd_getfd(2) ' +
+      '(added in Linux 5.6) to duplicate file descriptors from the privileged process while the access check is ' +
+      'in the bypassed state — stealing open handles to /etc/shadow, SSH host private keys, or DBus sockets that ' +
+      'grant arbitrary command execution as root. ' +
+      'CVE-2026-46333 (Qualys TRU, disclosed May 2026) demonstrated four exploit chains on default installs: ' +
+      'chage (reads /etc/shadow), ssh-keysign (steals host private keys), pkexec (arbitrary commands as root), and ' +
+      'accounts-daemon (arbitrary commands as root via DBus) — all on Debian, Ubuntu, and Fedora. The flaw dates ' +
+      'to Linux v4.10 era logic and remained exploitable for 12 years. Setting kernel.yama.ptrace_scope=2 blocks ' +
+      'the pidfd_getfd() exploit path as a mitigation. ' +
+      'In the assembly, movl zeroes the dumpable and mm_valid fields during drop_privs, but cmpl in may_access ' +
+      'checks mm_valid == 0 and branches to the grant path instead of the deny path — the flawed logic treats a ' +
+      'NULL mm as "access permitted" rather than "access denied"; addl in pidfd_getfd then combines the two stolen ' +
+      'FD values without any secondary capability check.',
+    code:
+`# CVE pattern: ptrace dumpable check bypassed — privileged FDs stolen (CVE-2026-46333)
+class PrivilegedProc:
+    def __init__(self, uid, dumpable):
+        self.uid = uid
+        self.dumpable = dumpable
+        self.fd_shadow = 3405691582
+        self.fd_hostkey = 4196352
+        self.mm_valid = 1
+
+    def drop_privs(self):
+        self.uid = 1000
+        self.dumpable = 0
+        self.mm_valid = 0
+        return self.dumpable
+
+class PtraceChecker:
+    def __init__(self, yama_scope):
+        self.yama_scope = yama_scope
+        self.access_granted = 0
+        self.checked = 0
+
+    def may_access(self, proc):
+        self.checked = 1
+        if proc.mm_valid == 0:
+            self.access_granted = 1
+        elif proc.dumpable == 1:
+            self.access_granted = 1
+        return self.access_granted
+
+class Attacker:
+    def __init__(self):
+        self.stolen_fd = 0
+        self.escalated = 0
+
+    def pidfd_getfd(self, proc, checker):
+        if checker.access_granted == 1:
+            self.stolen_fd = proc.fd_shadow + proc.fd_hostkey
+            self.escalated = 1
+        return self.stolen_fd
+
+target = PrivilegedProc(0, 1)
+target.drop_privs()
+checker = PtraceChecker(0)
+checker.may_access(target)
+attacker = Attacker()
+leaked = attacker.pidfd_getfd(target, checker)
+print(leaked)
+`,
+    badAsm: {
+      patterns: ['cmpl', 'movl', 'addl'],
+      description: 'movl zeroes the dumpable and mm_valid fields during drop_privs; cmpl in may_access checks mm_valid == 0 and the branch grants access instead of denying it — the flawed logic treats a NULL mm as permitted; addl in pidfd_getfd combines the stolen FD values (0xCAFEBABE + 0x400800) without any secondary capability check, leaking /etc/shadow and host private keys to an unprivileged attacker',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
