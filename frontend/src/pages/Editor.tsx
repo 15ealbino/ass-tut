@@ -16912,6 +16912,89 @@ print(leaked)
       description: 'movl zeroes the dumpable and mm_valid fields during drop_privs; cmpl in may_access checks mm_valid == 0 and the branch grants access instead of denying it — the flawed logic treats a NULL mm as permitted; addl in pidfd_getfd combines the stolen FD values (0xCAFEBABE + 0x400800) without any secondary capability check, leaking /etc/shadow and host private keys to an unprivileged attacker',
     },
   },
+  {
+    id: 'abort-path-inversion',
+    name: 'ABORT PATH LOGIC INVERSION',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'An inverted condition in a transaction rollback path drops a reference it never took, draining an object\'s refcount until it is freed while still referenced — a use-after-free that yields local root.',
+    explanation:
+      'Abort path logic inversion (CWE-480 Use of Incorrect Operator, leading to CWE-416 Use After Free) arises in ' +
+      'transactional kernel code where every "commit" step has a mirror-image "abort" step that must undo exactly what ' +
+      'was done. Error and rollback paths are rarely exercised by normal workloads or tests, so a single flipped ' +
+      'condition can survive for years: the abort handler releases a reference when the element is active instead of ' +
+      'when it is inactive, so each failed transaction decrements the target\'s reference counter one extra time. ' +
+      'Because the attacker controls how often a transaction fails, they can drive the counter to zero on demand. ' +
+      'A later legitimate deletion then frees the object while another structure still holds a pointer to it. ' +
+      'CVE-2026-23111 (Linux nf_tables, CWE-416, CVSS 7.8) is the defining example: an inverted activity check in ' +
+      'the abort path of a failed nf_tables transaction let repeated aborts drain a chain\'s use counter while a ' +
+      'catch-all set element\'s verdict still referenced that chain, so deleting the chain left a dangling pointer. ' +
+      'The upstream fix (February 2026) removed one "!" character. Exodus Intelligence published a full root exploit ' +
+      'in June 2026 with >99% reliability on Debian Bookworm/Trixie and Ubuntu 22.04/24.04, and FuzzingLabs ' +
+      'independently reproduced it on RHEL 10. It is reachable by unprivileged users through user namespaces, so ' +
+      'restricting unprivileged user namespaces blocks the known exploit path until the kernel is patched. The attacker ' +
+      'reclaims the freed chain slot with sprayed data and gains control of what the dangling verdict pointer reads. ' +
+      'In the assembly, cmpl in abort_should_put compares elem_active against 1 and the branch falls through to the ' +
+      'put path for an active element — the inverted sense of the intended check; Chain_put\'s movl loads use, ' +
+      'leal -1 decrements it and movl stores it back with no underflow guard; cmpl in destroy sees use == 0 and ' +
+      'frees the chain, and eval_verdict\'s movl then returns the attacker-sprayed rule_ptr through the stale reference.',
+    code:
+`# CVE pattern: inverted check in nf_tables abort path drains chain refcount (CVE-2026-23111)
+class Chain:
+    def __init__(self, handle):
+        self.handle = handle
+        self.use = 2
+        self.freed = 0
+        self.rule_ptr = 4198400
+
+    def put(self):
+        self.use -= 1
+        return self.use
+
+    def destroy(self):
+        if self.use == 0:
+            self.freed = 1
+            self.rule_ptr = 0
+        return self.freed
+
+class CatchallElem:
+    def __init__(self, chain_handle):
+        self.chain_handle = chain_handle
+        self.active = 1
+
+class Transaction:
+    def __init__(self):
+        self.aborts = 0
+
+    def abort_should_put(self, elem_active):
+        self.aborts += 1
+        if elem_active == 1:
+            return 1
+        return 0
+
+def eval_verdict(active, elem_handle, chain_handle, rule_ptr):
+    if active == 1 and elem_handle == chain_handle:
+        return rule_ptr
+    return 0
+
+chain = Chain(7)
+elem = CatchallElem(7)
+txn = Transaction()
+for i in range(2):
+    if txn.abort_should_put(elem.active) == 1:
+        chain.put()
+chain.destroy()
+spray = 3735928559
+if chain.freed == 1:
+    chain.rule_ptr = spray
+target = eval_verdict(elem.active, elem.chain_handle, chain.handle, chain.rule_ptr)
+print(target)
+`,
+    badAsm: {
+      patterns: ['cmpl', 'leal', 'movl'],
+      description: 'cmpl in abort_should_put tests elem_active == 1 and the branch takes the put path for an active element — the inverted condition; leal -1 in Chain_put decrements the use counter with no underflow or ownership check, and two aborts drain it to zero; cmpl in destroy frees the chain while the catch-all element still references it, and movl in eval_verdict returns the sprayed 0xDEADBEEF rule pointer through the dangling reference',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
