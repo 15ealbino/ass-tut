@@ -16995,6 +16995,92 @@ print(target)
       description: 'cmpl in abort_should_put tests elem_active == 1 and the branch takes the put path for an active element — the inverted condition; leal -1 in Chain_put decrements the use counter with no underflow or ownership check, and two aborts drain it to zero; cmpl in destroy frees the chain while the catch-all element still references it, and movl in eval_verdict returns the sprayed 0xDEADBEEF rule pointer through the dangling reference',
     },
   },
+  {
+    id: 'tc-action-race-uaf',
+    name: 'TC ACTION RACE UAF',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'A race between traffic-control filter creation and deletion frees an action object while it is still being bound to a new filter, yielding a use-after-free that grants local root.',
+    explanation:
+      'Traffic-control action race UAF (CWE-416 Use After Free via CWE-362 Race Condition) occurs in the Linux ' +
+      'kernel\'s net/sched act_api subsystem, which manages packet-classification actions attached to tc filters. ' +
+      'When a NEWTFILTER netlink request runs concurrently with a DELFILTER request targeting the same action, the ' +
+      'deletion path calls tcf_action_cleanup and decrements the action\'s refcount to zero — freeing the underlying ' +
+      'tcf_common structure — while the creation path is still mid-way through tcf_action_init_1, about to bind the ' +
+      'now-freed action to the new filter. The creation path then writes into the freed slab object, corrupting ' +
+      'whatever has been reallocated in its place. CVE-2026-53264 (Linux net/sched, CWE-416, CVSS 7.8) is the ' +
+      'canonical instance: it affects kernels from 4.14 through 6.18.35 and 7.0.12. The fix adds a per-action mutex ' +
+      'in act_api.c and act_api.h that serializes bind and cleanup, closing the race window entirely. Exploitation ' +
+      'requires CAP_NET_ADMIN inside a user namespace, which unprivileged users can obtain on default Ubuntu and ' +
+      'Fedora installations via unshare. A working root exploit targeting CentOS Stream 9 was published alongside ' +
+      'the disclosure, and Feedly flagged the CVE as exploited in the wild. The attacker sprays replacement objects ' +
+      'into the freed slab slot and gains an arbitrary-write primitive through the stale action pointer. In the ' +
+      'assembly, movl in action_get increments refcnt without an atomic guard while a concurrent subl in action_put ' +
+      'decrements it; cmpl tests refcnt against zero and the branch enters cleanup_action which zeroes the structure ' +
+      'via movl stores; the racing movl in bind_action then writes tcfa_action into the freed slot, corrupting the ' +
+      'replacement object and giving the attacker control of a kernel function pointer.',
+    code:
+`# CVE pattern: tc filter create/delete race frees action mid-bind (CVE-2026-53264)
+class TcAction:
+    def __init__(self, index):
+        self.index = index
+        self.refcnt = 1
+        self.tcfa_action = 0
+        self.freed = 0
+        self.data = 1094795585
+
+    def get(self):
+        self.refcnt += 1
+        return self.refcnt
+
+    def put(self):
+        self.refcnt -= 1
+        if self.refcnt == 0:
+            self.freed = 1
+            self.data = 0
+        return self.refcnt
+
+class TcFilter:
+    def __init__(self, handle):
+        self.handle = handle
+        self.action_ref = 0
+        self.bound = 0
+
+def tc_new_filter(filt, act):
+    act.get()
+    filt.action_ref = act.index
+    return 1
+
+def tc_del_filter(filt, act):
+    if filt.action_ref == act.index:
+        act.put()
+        filt.action_ref = 0
+    return 1
+
+def tc_bind_action(filt, act):
+    if act.freed == 0:
+        act.tcfa_action = 1
+        filt.bound = 1
+    return act.data
+
+act = TcAction(42)
+filt_a = TcFilter(1)
+filt_b = TcFilter(2)
+tc_new_filter(filt_a, act)
+tc_new_filter(filt_b, act)
+tc_del_filter(filt_a, act)
+tc_del_filter(filt_b, act)
+spray = 3735928559
+if act.freed == 1:
+    act.data = spray
+result = tc_bind_action(filt_a, act)
+print(result)
+`,
+    badAsm: {
+      patterns: ['movl', 'subl', 'cmpl'],
+      description: 'movl in action_get loads and increments refcnt without an atomic guard; subl in the concurrent action_put decrements refcnt and cmpl tests it against zero — the branch enters cleanup_action which zeroes the structure with movl stores; the racing movl in bind_action then writes tcfa_action into the freed slab slot, corrupting the replacement object and yielding an arbitrary kernel write primitive through the stale action pointer',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
