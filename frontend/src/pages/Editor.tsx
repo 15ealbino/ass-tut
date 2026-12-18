@@ -17081,6 +17081,75 @@ print(result)
       description: 'movl in action_get loads and increments refcnt without an atomic guard; subl in the concurrent action_put decrements refcnt and cmpl tests it against zero — the branch enters cleanup_action which zeroes the structure with movl stores; the racing movl in bind_action then writes tcfa_action into the freed slab slot, corrupting the replacement object and yielding an arbitrary kernel write primitive through the stale action pointer',
     },
   },
+  {
+    id: 'af-packet-hdr-race',
+    name: 'AF_PACKET HDR RACE',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'A race between raw packet transmission and network device reconfiguration causes an out-of-bounds heap write when the kernel copies a header using a stale, larger length into a buffer sized for the new, smaller header.',
+    explanation:
+      'AF_PACKET header-length race (CWE-787 Out-of-Bounds Write via CWE-362 Race Condition) occurs in the Linux ' +
+      'kernel\'s AF_PACKET socket subsystem, which allows user-space programs to send and receive raw network frames. ' +
+      'When packet_snd() begins transmitting a frame it reads the network device\'s hard_header_len field to determine ' +
+      'how many bytes of link-layer header to copy from user space into the socket buffer. If a concurrent thread ' +
+      'reconfigures the network device — for example by changing the encapsulation mode or toggling a tunnel — the ' +
+      'hard_header_len value can shrink between the moment packet_snd() snapshots it for the copy length and the moment ' +
+      'the kernel allocates the skb using the now-smaller current value. The copy operation then uses the original, ' +
+      'larger length, writing past the end of the undersized buffer and corrupting adjacent slab objects on the kernel ' +
+      'heap. CVE-2026-74582 (Linux AF_PACKET, CWE-787, CVSS 7.8) is the canonical instance: it affects kernels through ' +
+      '7.2-rc6 and was fixed in upstream commit 03390aa by snapshotting hard_header_len under the device lock at the ' +
+      'start of packet_snd() so allocation and copy use a consistent value. A local attacker with CAP_NET_RAW — ' +
+      'obtainable via user namespaces on default Ubuntu and Fedora installations — triggers the race by simultaneously ' +
+      'sending raw packets on an AF_PACKET socket and toggling the device configuration in a tight loop, achieving a ' +
+      'controlled heap overwrite that corrupts a function pointer in a neighboring kernel structure and yields arbitrary ' +
+      'code execution as root. In the assembly, movl loads hard_header_len into a register at the start of packet_snd; ' +
+      'a concurrent movl from the reconfiguration path stores a smaller value to the same device field; the subsequent ' +
+      'rep movsb in the copy path uses the stale, larger ecx count, writing past the allocated buffer boundary and ' +
+      'corrupting whatever the allocator placed adjacent in the slab.',
+    code:
+`# CVE pattern: AF_PACKET hard_header_len race during send (CVE-2026-74582)
+class NetDevice:
+    def __init__(self, hdr_len):
+        self.hard_header_len = hdr_len
+        self.mtu = 1500
+
+    def reconfigure(self, new_len):
+        self.hard_header_len = new_len
+        return self.hard_header_len
+
+class SkBuff:
+    def __init__(self, size):
+        self.size = size
+        self.written = 0
+        self.overflow = 0
+
+    def copy_from_user(self, length):
+        self.written = length
+        if length > self.size:
+            self.overflow = length - self.size
+        return self.written
+
+def packet_snd(dev, user_len):
+    hdr_len = dev.hard_header_len
+    dev.reconfigure(6)
+    alloc_sz = dev.hard_header_len + user_len
+    skb = SkBuff(alloc_sz)
+    skb.copy_from_user(hdr_len + user_len)
+    return skb.overflow
+
+dev = NetDevice(14)
+oob = packet_snd(dev, 64)
+if oob > 0:
+    print(oob)
+spray = 3735928559
+dev.hard_header_len = 14
+print(spray)
+`,
+    badAsm: {
+      patterns: ['movl', 'rep movsb', 'cmpl'],
+      description: 'movl loads hard_header_len into a register at the start of packet_snd to size the header copy; a concurrent movl from the device reconfiguration path stores a smaller value to the same device field; the subsequent rep movsb in the copy path uses the stale larger ecx count and cmpl against the buffer boundary is never reached — the copy writes past the allocated skb buffer and corrupts adjacent slab objects with attacker-controlled data',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
