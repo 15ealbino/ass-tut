@@ -17150,6 +17150,57 @@ print(spray)
       description: 'movl loads hard_header_len into a register at the start of packet_snd to size the header copy; a concurrent movl from the device reconfiguration path stores a smaller value to the same device field; the subsequent rep movsb in the copy path uses the stale larger ecx count and cmpl against the buffer boundary is never reached — the copy writes past the allocated skb buffer and corrupts adjacent slab objects with attacker-controlled data',
     },
   },
+  {
+    id: 'unchecked-return',
+    name: 'UNCHECKED RETURN VALUE',
+    severity: 'CRITICAL',
+    category: 'Code Execution',
+    description: 'Security-critical function returns an error code that the caller ignores, allowing execution to continue with a NULL-derived or invalid pointer.',
+    explanation:
+      'Unchecked return value (CWE-252) occurs when a function that can fail — returning NULL, 0, or an error ' +
+      'code — is called without testing its result. The caller proceeds as though the operation succeeded, using ' +
+      'the error sentinel (typically 0 / NULL) as a valid pointer or buffer size. In kernel code, an unchecked ' +
+      'kmalloc returns NULL; the next dereference writes to address 0x0, which on systems without mmap_min_addr ' +
+      'an attacker has mapped with shellcode — turning a simple missing check into full code execution. ' +
+      'CVE-2025-37785 (Linux kernel ICMP) is a critical example: skb_put() returned NULL when the socket buffer ' +
+      'lacked space, but the caller dereferenced the result unconditionally, causing a null-pointer dereference ' +
+      'exploitable for denial of service or — on older kernels — ring-0 code execution via page-zero mapping. ' +
+      'CVE-2023-52434 (Linux SMB client) ignored the return value of ksmbd_vfs_kern_path_locked(), triggering ' +
+      'a NULL dereference in a privileged context. CWE-252 appears in the 2024 CWE Top 25 most dangerous ' +
+      'software weaknesses. In the assembly, `call` to alloc stores 0 in %eax (the error return) but no ' +
+      '`cmpl $0` / `je` guard follows — the raw 0 value flows directly into `addl` with attacker-supplied ' +
+      'data, producing a write to a NULL-derived address that the attacker has pre-mapped with shellcode.',
+    code:
+`# CVE pattern: alloc returns 0 (error) — caller uses NULL as valid ptr
+class MemoryPool:
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.used = 0
+        self.last_ptr = 0
+
+    def alloc(self, size):
+        if self.used + size > self.capacity:
+            return 0
+        self.used += size
+        self.last_ptr = self.used
+        return self.last_ptr
+
+    def write_at(self, ptr, value):
+        result = ptr + value
+        return result
+
+pool = MemoryPool(64)
+ptr1 = pool.alloc(32)
+ptr2 = pool.alloc(32)
+ptr3 = pool.alloc(32)
+written = pool.write_at(ptr3, 3735928559)
+print(written)
+`,
+    badAsm: {
+      patterns: ['call', 'addl', 'movl'],
+      description: 'call to alloc returns 0 (error: pool exhausted) in %eax but no cmpl/je guard checks the return value; movl loads the raw 0 into the operand of addl which combines it with the attacker-supplied value (0xDEADBEEF) — in a real system the NULL-derived pointer write corrupts page-zero memory or triggers a dereference the attacker has pre-mapped with shellcode',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
