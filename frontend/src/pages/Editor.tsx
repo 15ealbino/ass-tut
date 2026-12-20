@@ -17201,6 +17201,59 @@ print(written)
       description: 'call to alloc returns 0 (error: pool exhausted) in %eax but no cmpl/je guard checks the return value; movl loads the raw 0 into the operand of addl which combines it with the attacker-supplied value (0xDEADBEEF) — in a real system the NULL-derived pointer write corrupts page-zero memory or triggers a dereference the attacker has pre-mapped with shellcode',
     },
   },
+  {
+    id: 'driver-mmap-overmap',
+    name: 'DRIVER MMAP OVERMAP',
+    severity: 'CRITICAL',
+    category: 'Code Execution',
+    description: 'Device driver mmap handler maps physical memory into userspace without validating the requested size, exposing adjacent kernel memory.',
+    explanation:
+      'Driver mmap overmap (CWE-119 / CWE-269) occurs when a device driver\'s mmap file operation maps ' +
+      'physical device memory (MMIO registers, DMA buffers) into userspace without checking that the ' +
+      'requested mapping size does not exceed the device\'s actual memory region. An attacker opens the ' +
+      'device node (/dev/vpu, /dev/video, etc.) and calls mmap() with a length far larger than the ' +
+      'device region — the kernel dutifully creates page table entries that extend past the device\'s ' +
+      'physical address range into adjacent physical memory, which may contain kernel text, page tables, ' +
+      'or other processes\' data. The attacker gains direct read/write access to kernel memory from ' +
+      'unprivileged userspace, bypassing all software protections. Google Project Zero\'s 2026 Pixel 10 ' +
+      'exploit chain demonstrated this class: the /dev/vpu driver for the Chips&Media Wave677DV on ' +
+      'Tensor G5 mapped physical memory without validating the size parameter, enabling a zero-click ' +
+      'root chain from a Dolby decoder entry point (CVE-2025-54957). CVE-2013-2595 (Qualcomm camera ' +
+      'driver) and CVE-2016-3859 (Qualcomm video driver) are earlier examples where unchecked mmap ' +
+      'handlers allowed full physical memory access from userspace. In the assembly, addl computes ' +
+      'base + offset + length with no cmpl guard against the region size — the oversized sum flows ' +
+      'into mapped_end unchecked, and the subsequent read_phys call loads kernel data (0xDEADBEEF) ' +
+      'directly into %eax from an address past the device boundary.',
+    code:
+`# CVE pattern: driver mmap maps phys region without size validation
+class VpuDriver:
+    def __init__(self, mmio_base, mmio_size):
+        self.mmio_base = mmio_base
+        self.mmio_size = mmio_size
+        self.mapped_end = 0
+        self.kernel_data = 3735928559
+
+    def mmap(self, offset, length):
+        mapped = self.mmio_base + offset + length
+        self.mapped_end = mapped
+        return mapped
+
+    def read_phys(self, addr):
+        limit = self.mmio_base + self.mmio_size
+        if addr >= limit:
+            return self.kernel_data
+        return 0
+
+dev = VpuDriver(4096, 256)
+end = dev.mmap(0, 65536)
+leaked = dev.read_phys(4352)
+print(leaked)
+`,
+    badAsm: {
+      patterns: ['addl', 'movl', 'cmpl'],
+      description: 'addl computes mmio_base + offset + length without any cmpl guard verifying that length does not exceed mmio_size — the oversized mapping address flows unchecked into mapped_end; when read_phys is called with an address at the device region boundary, cmpl confirms addr >= limit and movl loads kernel_data (0xDEADBEEF) directly into %eax — in a real driver this read targets physical memory adjacent to the device MMIO that the kernel never intended to expose',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
