@@ -296,6 +296,33 @@ function formatDivZeroTotals(totals?: Record<string, number>): string {
     .join(' · ')
 }
 
+// ─── Floor-division / modulo sign-semantics presentation ───────────────────
+// Backend flags a `//` or `%` whose emitted C `int` divide returns a DIFFERENT
+// value than Python for negative operands: C `/` truncates toward zero where
+// Python `//` floors (floordiv-trunc), and C `%` takes the dividend's sign where
+// Python `%` takes the divisor's (mod-sign). The marker is the compact glyph
+// shown next to a flagged line in the TRACE legend; the label names the kind in
+// tooltips. Order matches the backend's stable kind order.
+const DIVMOD_ORDER = ['floordiv-trunc', 'mod-sign'] as const
+const DIVMOD_MARKER: Record<string, string> = {
+  'floordiv-trunc': '⌊≠', // C truncates toward 0 — differs from Python's floor
+  'mod-sign': '%±',       // C `%` sign follows the dividend, not the divisor
+}
+const DIVMOD_LABEL: Record<string, string> = {
+  'floordiv-trunc': 'C `/` truncates toward 0 ≠ Python floor (negatives differ)',
+  'mod-sign': 'C `%` sign follows dividend ≠ Python (sign of divisor)',
+}
+
+// Render a risk-count map as "C `/` truncates toward 0 ≠ Python floor 2 · ..." in
+// the stable DIVMOD_ORDER, skipping kinds the backend already omitted.
+function formatDivModTotals(totals?: Record<string, number>): string {
+  if (!totals) return ''
+  return DIVMOD_ORDER
+    .filter(k => (totals[k] ?? 0) > 0)
+    .map(k => `${DIVMOD_LABEL[k] ?? k} ${totals[k]}`)
+    .join(' · ')
+}
+
 // ─── Vulnerability catalogue ───────────────────────────────────────────────
 
 interface Vuln {
@@ -18121,6 +18148,26 @@ export default function EditorPage() {
               DIV0:: {result.divzero_summary.risks.length}
             </span>
           )}
+          {result.divmod_summary?.risk_totals && formatDivModTotals(result.divmod_summary.risk_totals) && (
+            <span
+              title={`Floor-div / modulo semantics — a // or % whose emitted C int divide returns a DIFFERENT value than Python for negative operands: ${formatDivModTotals(result.divmod_summary.risk_totals)}. This transpiler lowers Python // and % to C / and %, but C integer division truncates toward zero (Python // floors toward −∞) and C % takes the sign of the dividend (Python % takes the sign of the divisor). So -7 // 2 is -4 in Python but -3 in the compiled asm, and -7 % 2 is 1 in Python but -1 — a silent Python→C porting bug. Click a flagged line below to see which.`}
+              style={{
+                fontSize: 9,
+                fontWeight: 700,
+                color: 'var(--text-muted)',
+                border: '1px solid var(--border-mid)',
+                borderRadius: 2,
+                padding: '0 6px',
+                letterSpacing: '0.08em',
+                marginRight: 6,
+                whiteSpace: 'nowrap',
+                fontFamily: 'Fira Code, monospace',
+                cursor: 'help',
+              }}
+            >
+              DIVMOD:: {result.divmod_summary.risks.length}
+            </span>
+          )}
           {result.construct_summary?.construct_totals && formatConstructTotals(result.construct_summary.construct_totals) && (
             <span
               title={`Construct map — the kind of Python statement on each mapped line: ${formatConstructTotals(result.construct_summary.construct_totals)}. Each construct lowers to a recognisable asm shape, so naming it points the eye straight at that shape in the ASM pane: a 'for' becomes a BACKWARD conditional jump (the loop back-edge), an 'if'/'elif' a FORWARD jump around its body (the branch-around), a 'def' a prologue/epilogue (push %ebp … leave; ret), a 'return' loads %eax then returns, a 'break' is an unconditional jump out of the loop. Reading those shapes off a disassembly — loop = backward branch, if/else = forward-around — is a day-one reverse-engineering skill; this chip is the Python-keyword→asm-shape key. Hover a line below for its own shape hint.`}
@@ -18173,6 +18220,10 @@ export default function EditorPage() {
             const divzeroTitle = divzero.length
               ? `\n${divzero.map(d => `⊘ ${DIVZERO_LABEL[d.kind] ?? d.kind}: ${d.message}`).join('\n')}`
               : ''
+            const divmod = mapping.divmod_hints ?? []
+            const divmodTitle = divmod.length
+              ? `\n${divmod.map(d => `≠ ${DIVMOD_LABEL[d.kind] ?? d.kind}: ${d.message}`).join('\n')}`
+              : ''
             const branchTitle = formatBranchSenses(mapping.branch_sense_counts)
               ? ` — branch: ${formatBranchSenses(mapping.branch_sense_counts)}`
               : ''
@@ -18208,7 +18259,7 @@ export default function EditorPage() {
                   boxShadow: isActive ? `0 0 6px ${mapping.color}55` : 'none',
                   transition: 'all 0.1s',
                 }}
-                title={`Line ${pyLine}: ${line} — ${count} asm instr${formTitle}${cycTitle}${mixTitle}${regsTitle}${memTitle}${addrTitle}${eflagsTitle}${branchTitle}${flagTitle}${hintTitle}${overflowTitle}${divzeroTitle}`}
+                title={`Line ${pyLine}: ${line} — ${count} asm instr${formTitle}${cycTitle}${mixTitle}${regsTitle}${memTitle}${addrTitle}${eflagsTitle}${branchTitle}${flagTitle}${hintTitle}${overflowTitle}${divzeroTitle}${divmodTitle}`}
               >
                 L{pyLine}: {line.trim().slice(0, 24)}{line.trim().length > 24 ? '…' : ''}
                 {count > 0 && (
@@ -18246,6 +18297,15 @@ export default function EditorPage() {
                     title={DIVZERO_LABEL[d.kind] ?? d.kind}
                   >
                     {DIVZERO_MARKER[d.kind] ?? '⊘'}
+                  </span>
+                ))}
+                {divmod.map(d => (
+                  <span
+                    key={d.kind}
+                    style={{ color: 'var(--red)', marginLeft: 3, fontWeight: 700 }}
+                    title={DIVMOD_LABEL[d.kind] ?? d.kind}
+                  >
+                    {DIVMOD_MARKER[d.kind] ?? '≠'}
                   </span>
                 ))}
               </button>
