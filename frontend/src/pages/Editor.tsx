@@ -17254,6 +17254,53 @@ print(leaked)
       description: 'addl computes mmio_base + offset + length without any cmpl guard verifying that length does not exceed mmio_size — the oversized mapping address flows unchecked into mapped_end; when read_phys is called with an address at the device region boundary, cmpl confirms addr >= limit and movl loads kernel_data (0xDEADBEEF) directly into %eax — in a real driver this read targets physical memory adjacent to the device MMIO that the kernel never intended to expose',
     },
   },
+  {
+    id: 'gpu-ib-overflow',
+    name: 'GPU IB OVERFLOW',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'GPU driver passes user-supplied indirect buffer sizes to hardware without per-ring packet limits, allowing DMA to overwrite adjacent kernel memory.',
+    explanation:
+      'GPU indirect buffer overflow (CWE-120) occurs when a GPU driver\'s command submission path ' +
+      'accepts user-supplied buffer sizes without validating them against per-ring maximum packet ' +
+      'limits. In the amdgpu driver, the amdgpu_cs_p2_ib() function passed user-supplied ib_bytes ' +
+      'directly to the hardware ring without checking that the size was within the ring\'s capacity. ' +
+      'An attacker with access to the GPU device node (/dev/dri/renderD128) submits a command buffer ' +
+      'with ib_bytes set far beyond the GFX ring\'s maximum — the DMA engine processes the oversized ' +
+      'buffer and writes past the allocated ring memory into adjacent kernel heap objects, achieving ' +
+      'kernel memory corruption from an unprivileged local context. CVE-2026-80576 (CVSS 8.8) in the ' +
+      'Linux drm/amdgpu driver is the canonical example: on GFX rings, oversized IBs corrupted ring ' +
+      'control state and adjacent slab objects, enabling privilege escalation with scope change ' +
+      '(AV:L/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H). The fix adds per-ring packet-size limits in the ' +
+      'submission validation path. In the assembly, addl accumulates ib_bytes into ring_pos without ' +
+      'a preceding cmpl against ring_size — the write extends past the ring boundary and overwrites ' +
+      'kernel_guard with attacker-controlled data.',
+    code:
+`# CVE pattern: oversized GPU indirect buffer bypasses ring size limit
+class GfxRing:
+    def __init__(self, ring_size):
+        self.ring_size = ring_size
+        self.ring_pos = 0
+        self.corrupted = 0
+        self.kernel_guard = 3735928559
+
+    def submit_ib(self, ib_bytes):
+        self.ring_pos = self.ring_pos + ib_bytes
+        if self.ring_pos > self.ring_size:
+            self.corrupted = 1
+            return self.kernel_guard
+        return 0
+
+ring = GfxRing(256)
+result = ring.submit_ib(65536)
+print(result)
+print(ring.corrupted)
+`,
+    badAsm: {
+      patterns: ['addl', 'movl', 'cmpl'],
+      description: 'addl accumulates the user-supplied ib_bytes directly into ring_pos without any preceding cmpl against ring_size to reject the oversized buffer — the sum overflows past the ring boundary; only after the damage is done does cmpl compare ring_pos against ring_size and movl loads kernel_guard (0xDEADBEEF) into %eax, simulating the corrupted kernel data an attacker reads back after the DMA engine has written past the allocated ring buffer',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
