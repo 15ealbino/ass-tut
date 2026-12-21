@@ -65,6 +65,13 @@ export interface LineMapping {
   // runtime divisor that may reach zero ("div-by-runtime", CWE-369). Empty when
   // nothing fires. The crash-lens complement to strength_hints' "div-var".
   divzero_hints?: DivZeroHint[]
+  // Division-semantics divergence hints: source-level notes for this line whose
+  // divide computes a quietly WRONG answer versus Python, because the transpiler
+  // maps both `/` and `//` onto one truncating C `int` divide — a `/` dropping
+  // its fraction ("truediv-trunc") or a `//` with a negative operand off by one
+  // ("floordiv-neg"). Empty when nothing fires. The wrong-answer-lens complement
+  // to divzero_hints (crash) and strength_hints' "div-var" (cost) on the same idiv.
+  truncation_hints?: TruncationHint[]
   // Branch-sense map: how this line's conditional jumps split by sense
   // (signed / unsigned / equality / unconditional / other). Only nonzero senses
   // are present. The signed-vs-unsigned split is the comparison-safety signal.
@@ -170,6 +177,29 @@ export interface DivZeroSummary {
   // omitted); risks lists every flagged line, ordered by (py_line, kind).
   risk_totals: Record<string, number>
   risks: DivZeroSummaryEntry[]
+}
+
+export interface TruncationHint {
+  // "truediv-trunc" | "floordiv-neg" — a stable label for grouping / marking.
+  kind: string
+  // Plain-English note tying the Python divide to the truncating C `int` divide
+  // it becomes (both `/` and `//` map to C `/`), and the quietly wrong quotient
+  // that disagrees with what Python would compute.
+  message: string
+}
+
+export interface TruncationSummaryEntry {
+  py_line: number
+  kind: string
+  message: string
+}
+
+export interface TruncationSummary {
+  // Program-wide division-semantics divergence hints. hint_totals maps each kind
+  // to the number of lines carrying it (ordered truediv-trunc, floordiv-neg;
+  // zeros omitted); hints lists every flagged line, ordered by (py_line, kind).
+  hint_totals: Record<string, number>
+  hints: TruncationSummaryEntry[]
 }
 
 export interface Branch {
@@ -339,6 +369,9 @@ export interface CompileResponse {
   // Source-level division-by-zero risk hints (transpile pipeline); null/absent
   // for pyghidra (no per-line Python→asm mapping to hang hints off).
   divzero_summary?: DivZeroSummary | null
+  // Source-level division-semantics divergence hints (transpile pipeline);
+  // null/absent for pyghidra (no per-line Python→asm mapping to hang hints off).
+  truncation_summary?: TruncationSummary | null
   // Construct map (transpile pipeline); null/absent for pyghidra.
   construct_summary?: ConstructSummary | null
 }

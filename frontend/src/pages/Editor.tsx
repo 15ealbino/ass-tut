@@ -296,6 +296,35 @@ function formatDivZeroTotals(totals?: Record<string, number>): string {
     .join(' · ')
 }
 
+// ─── Division-semantics (truncation) hint presentation ─────────────────────
+// Backend flags a divide that computes a quietly WRONG answer versus Python,
+// because the transpiler maps both `/` and `//` onto the one truncating C `int`
+// divide: a `/` drops its fraction (truediv-trunc — Python `/` is float
+// division) or a `//` with a negative operand is off by one (floordiv-neg —
+// Python `//` floors toward −∞, C `/` truncates toward 0). No crash, no wrap —
+// just a wrong number the asm's idiv can't be read back to. The marker is the
+// compact glyph shown next to a flagged line in the TRACE legend; the label
+// names the kind in tooltips. Order matches the backend's stable kind order.
+const TRUNCATION_ORDER = ['truediv-trunc', 'floordiv-neg'] as const
+const TRUNCATION_MARKER: Record<string, string> = {
+  'truediv-trunc': '⌊⌋', // float `/` truncated to int — fraction dropped
+  'floordiv-neg': '±1',  // `//` on a negative — floor vs trunc, off by one
+}
+const TRUNCATION_LABEL: Record<string, string> = {
+  'truediv-trunc': 'float `/` → truncating int divide (fraction dropped)',
+  'floordiv-neg': 'negative `//` → trunc-toward-0 vs Python floor (off by one)',
+}
+
+// Render a hint-count map as "float `/` → truncating int divide 2 · ..." in the
+// stable TRUNCATION_ORDER, skipping kinds the backend already omitted.
+function formatTruncationTotals(totals?: Record<string, number>): string {
+  if (!totals) return ''
+  return TRUNCATION_ORDER
+    .filter(k => (totals[k] ?? 0) > 0)
+    .map(k => `${TRUNCATION_LABEL[k] ?? k} ${totals[k]}`)
+    .join(' · ')
+}
+
 // ─── Vulnerability catalogue ───────────────────────────────────────────────
 
 interface Vuln {
@@ -18021,6 +18050,26 @@ export default function EditorPage() {
               DIV0:: {result.divzero_summary.risks.length}
             </span>
           )}
+          {result.truncation_summary?.hint_totals && formatTruncationTotals(result.truncation_summary.hint_totals) && (
+            <span
+              title={`Division-truncation divergences — a divide whose emitted asm computes a quietly WRONG answer versus Python: ${formatTruncationTotals(result.truncation_summary.hint_totals)}. The transpiler maps both Python operators onto the one C int divide, which truncates toward zero: Python's / is true division (7 / 2 == 3.5) but becomes a truncating integer divide (3), and // floors toward −∞ (-7 // 2 == -4) while C truncates toward 0 (-3). No crash, no INT_MAX wrap — just a dropped fraction or an off-by-one you cannot recover from the idiv alone. Click a flagged line below to see the divide it becomes.`}
+              style={{
+                fontSize: 9,
+                fontWeight: 700,
+                color: 'var(--text-muted)',
+                border: '1px solid var(--border-mid)',
+                borderRadius: 2,
+                padding: '0 6px',
+                letterSpacing: '0.08em',
+                marginRight: 6,
+                whiteSpace: 'nowrap',
+                fontFamily: 'Fira Code, monospace',
+                cursor: 'help',
+              }}
+            >
+              TRUNC:: {result.truncation_summary.hints.length}
+            </span>
+          )}
           {result.construct_summary?.construct_totals && formatConstructTotals(result.construct_summary.construct_totals) && (
             <span
               title={`Construct map — the kind of Python statement on each mapped line: ${formatConstructTotals(result.construct_summary.construct_totals)}. Each construct lowers to a recognisable asm shape, so naming it points the eye straight at that shape in the ASM pane: a 'for' becomes a BACKWARD conditional jump (the loop back-edge), an 'if'/'elif' a FORWARD jump around its body (the branch-around), a 'def' a prologue/epilogue (push %ebp … leave; ret), a 'return' loads %eax then returns, a 'break' is an unconditional jump out of the loop. Reading those shapes off a disassembly — loop = backward branch, if/else = forward-around — is a day-one reverse-engineering skill; this chip is the Python-keyword→asm-shape key. Hover a line below for its own shape hint.`}
@@ -18073,6 +18122,10 @@ export default function EditorPage() {
             const divzeroTitle = divzero.length
               ? `\n${divzero.map(d => `⊘ ${DIVZERO_LABEL[d.kind] ?? d.kind}: ${d.message}`).join('\n')}`
               : ''
+            const truncation = mapping.truncation_hints ?? []
+            const truncationTitle = truncation.length
+              ? `\n${truncation.map(t => `⌊⌋ ${TRUNCATION_LABEL[t.kind] ?? t.kind}: ${t.message}`).join('\n')}`
+              : ''
             const branchTitle = formatBranchSenses(mapping.branch_sense_counts)
               ? ` — branch: ${formatBranchSenses(mapping.branch_sense_counts)}`
               : ''
@@ -18108,7 +18161,7 @@ export default function EditorPage() {
                   boxShadow: isActive ? `0 0 6px ${mapping.color}55` : 'none',
                   transition: 'all 0.1s',
                 }}
-                title={`Line ${pyLine}: ${line} — ${count} asm instr${formTitle}${cycTitle}${mixTitle}${regsTitle}${memTitle}${addrTitle}${eflagsTitle}${branchTitle}${flagTitle}${hintTitle}${overflowTitle}${divzeroTitle}`}
+                title={`Line ${pyLine}: ${line} — ${count} asm instr${formTitle}${cycTitle}${mixTitle}${regsTitle}${memTitle}${addrTitle}${eflagsTitle}${branchTitle}${flagTitle}${hintTitle}${overflowTitle}${divzeroTitle}${truncationTitle}`}
               >
                 L{pyLine}: {line.trim().slice(0, 24)}{line.trim().length > 24 ? '…' : ''}
                 {count > 0 && (
@@ -18146,6 +18199,15 @@ export default function EditorPage() {
                     title={DIVZERO_LABEL[d.kind] ?? d.kind}
                   >
                     {DIVZERO_MARKER[d.kind] ?? '⊘'}
+                  </span>
+                ))}
+                {truncation.map(t => (
+                  <span
+                    key={t.kind}
+                    style={{ color: 'var(--red)', marginLeft: 3, fontWeight: 700 }}
+                    title={TRUNCATION_LABEL[t.kind] ?? t.kind}
+                  >
+                    {TRUNCATION_MARKER[t.kind] ?? '⌊⌋'}
                   </span>
                 ))}
               </button>
