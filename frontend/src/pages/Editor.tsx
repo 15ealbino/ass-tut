@@ -17301,6 +17301,89 @@ print(ring.corrupted)
       description: 'addl accumulates the user-supplied ib_bytes directly into ring_pos without any preceding cmpl against ring_size to reject the oversized buffer — the sum overflows past the ring boundary; only after the damage is done does cmpl compare ring_pos against ring_size and movl loads kernel_guard (0xDEADBEEF) into %eax, simulating the corrupted kernel data an attacker reads back after the DMA engine has written past the allocated ring buffer',
     },
   },
+  {
+    id: 'ret2csu',
+    name: 'RET2CSU GADGET CHAIN',
+    severity: 'CRITICAL',
+    category: 'Code Execution',
+    description: 'Universal gadgets in __libc_csu_init let an attacker set all three x86-64 argument registers and make an arbitrary indirect call, turning any stack overflow into full code execution.',
+    explanation:
+      'Return-to-CSU (ret2csu) exploits the universal gadgets embedded in __libc_csu_init — a CRT startup ' +
+      'function present in every dynamically-linked x86-64 ELF binary compiled with glibc (pre-2.34). The function ' +
+      'contains two gadgets: a "pop chain" (pop rbx; pop rbp; pop r12; pop r13; pop r14; pop r15; ret) that fills ' +
+      'six callee-saved registers from attacker-controlled stack data, and a "call gadget" (mov rdx, r15; mov rsi, ' +
+      'r14; mov edi, r13d; call qword ptr [r12 + rbx*8]) that transfers those values into the System V AMD64 ABI ' +
+      'argument registers and makes an indirect call through a function pointer. By setting rbx to 0 and r12 to the ' +
+      'GOT address of system(), the indirect call resolves to system(); r13 provides rdi (first argument) = address ' +
+      'of "/bin/sh", achieving a one-shot shell. Presented by Marco-Gisbert and Ripoll at Black Hat Asia 2018, ' +
+      'ret2csu is the go-to technique when a binary has too few gadgets for a traditional ROP chain — it requires ' +
+      'exactly two gadgets that are always present. Pwntools includes a dedicated ret2csu() module for automated ' +
+      'chain generation. Though glibc 2.34+ (2021) removed __libc_csu_init, the technique remains critical: ' +
+      'statically linked binaries, embedded firmware, IoT devices, and the millions of pre-2.34 installations still ' +
+      'carry the gadgets. The concept also generalizes — any CRT initialization or finalization code with a pop+call ' +
+      'pattern yields equivalent universal gadgets (e.g. __libc_start_main on modern glibc, _init/_fini on musl). ' +
+      'CVE-2024-27130 (QNAP QTS, CVSS 7.2) is a representative target: an unchecked strcpy in the share.cgi ' +
+      'no_resolve_username function overflows a stack buffer in a network-exposed binary, and public exploit analysis ' +
+      'demonstrates a ret2csu chain to set rdi and call system() for unauthenticated RCE. ' +
+      'In the assembly, movl stores attacker-chosen values (GOT address, /bin/sh pointer) into stack slots ' +
+      'representing the six callee-saved registers from the pop chain; imull computes r12 + rbx*8 for the indirect ' +
+      'call target address; addl combines the resolved target with the argument register values — the pop chain fills ' +
+      'registers from an overflowed stack frame with no integrity check, giving the attacker full control of the call ' +
+      'destination and all three argument registers via two gadgets guaranteed to exist in the binary.',
+    code:
+`# CVE pattern: ret2csu — CRT universal gadgets set args for arbitrary call
+class CSUGadgets:
+    def __init__(self, pop_addr, call_addr):
+        self.pop_addr = pop_addr
+        self.call_addr = call_addr
+        self.rbx = 0
+        self.rbp = 0
+        self.r12 = 0
+        self.r13 = 0
+        self.r14 = 0
+        self.r15 = 0
+
+    def pop_chain(self, rbx, rbp, r12, r13, r14, r15):
+        self.rbx = rbx
+        self.rbp = rbp
+        self.r12 = r12
+        self.r13 = r13
+        self.r14 = r14
+        self.r15 = r15
+        return self.pop_addr
+
+    def call_gadget(self):
+        edi = self.r13
+        rsi = self.r14
+        rdx = self.r15
+        target = self.r12 + self.rbx * 8
+        result = target + edi + rsi + rdx
+        return result
+
+class RopBuilder:
+    def __init__(self, overflow_addr):
+        self.overflow_addr = overflow_addr
+        self.chain_len = 0
+        self.final_rip = 0
+
+    def build(self, csu, got_entry, arg1, arg2, arg3):
+        csu.pop_chain(0, 1, got_entry, arg1, arg2, arg3)
+        self.final_rip = csu.call_gadget()
+        self.chain_len += 1
+        return self.final_rip
+
+csu = CSUGadgets(4196352, 4196320)
+chain = RopBuilder(4196608)
+got_system = 4214784
+bin_sh_ptr = 4217856
+hijacked = chain.build(csu, got_system, bin_sh_ptr, 0, 0)
+print(hijacked)
+`,
+    badAsm: {
+      patterns: ['movl', 'imull', 'addl'],
+      description: 'movl loads attacker-chosen values (GOT system() address 0x404000, /bin/sh pointer 0x405800) into stack slots representing the six callee-saved registers filled by the pop chain gadget; imull computes r12 + rbx*8 to resolve the indirect call target from the GOT entry; addl combines the resolved function address with the argument register values (edi, rsi, rdx) — the pop chain fills all six registers from the overflowed stack frame with no integrity check, so the call gadget dispatches system("/bin/sh") through two universal CRT gadgets',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
