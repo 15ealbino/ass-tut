@@ -17384,6 +17384,82 @@ print(hijacked)
       description: 'movl loads attacker-chosen values (GOT system() address 0x404000, /bin/sh pointer 0x405800) into stack slots representing the six callee-saved registers filled by the pop chain gadget; imull computes r12 + rbx*8 to resolve the indirect call target from the GOT entry; addl combines the resolved function address with the argument register values (edi, rsi, rdx) — the pop chain fills all six registers from the overflowed stack frame with no integrity check, so the call gadget dispatches system("/bin/sh") through two universal CRT gadgets',
     },
   },
+  {
+    id: 'decoder-state-corruption',
+    name: 'DECODER STATE CORRUPTION',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'An invalid state transition in a stream decoder leaves corrupted internal offsets, causing out-of-bounds writes on the output ring buffer during continued processing.',
+    explanation:
+      'Decoder state corruption occurs when a stream parser or decompressor encounters an invalid internal ' +
+      'state transition — such as a block-type switch to a nonexistent type — but fails to abort, continuing ' +
+      'to process data with corrupted bookkeeping. The canonical 2026 example is CVE-2026-111497 (Node2Shell, ' +
+      'CVSS 9.2): the Google Brotli C decoder\'s block-switch function returned a single boolean meaning both ' +
+      'format-error and need-more-input. The DecodeLiteralBlockSwitch caller discarded the return value ' +
+      'entirely, so when a crafted stream declared one block type but triggered a switch to a nonexistent type, ' +
+      'the decoder continued with stale Huffman tree pointers and a corrupted context-map offset. That offset ' +
+      'fed directly into a memmove16() on the output ring buffer, producing a heap out-of-bounds write that ' +
+      'overwrites adjacent allocations. Because Brotli is embedded in Node.js (zlib), Python, Bun, .NET, curl, ' +
+      'Envoy, and Firefox, a single crafted HTTP response with Content-Encoding: br could achieve remote code ' +
+      'execution on any server decompressing untrusted data. CISA added CVE-2026-111497 to the Known Exploited ' +
+      'Vulnerabilities catalog in October 2026, confirming active exploitation. The upstream fix changed the ' +
+      'return type to a dedicated BrotliDecoderErrorCode and added status checks on both decode paths. ' +
+      'In the assembly, cmpl compares the requested block type against the num_types limit — the comparison ' +
+      'detects the invalid type but the caller never checks the returned status flag; imull computes the ' +
+      'corrupted context-map offset by multiplying the out-of-range type by 256; addl adds that offset to the ' +
+      'ring buffer position, producing an index far past the allocated bounds; movl stores the attacker-controlled ' +
+      'payload at the corrupted index, landing the write outside allocated heap memory.',
+    code:
+`# CVE pattern: decoder state corruption — unchecked block switch causes OOB write
+class BlockState:
+    def __init__(self, num_types):
+        self.num_types = num_types
+        self.current = 0
+        self.ctx_offset = 0
+
+    def switch_type(self, new_type):
+        if new_type >= self.num_types:
+            self.ctx_offset = new_type * 256
+            return 0
+        self.current = new_type
+        return 1
+
+class RingDecoder:
+    def __init__(self, buf_size):
+        self.buf_size = buf_size
+        self.pos = 0
+        self.oob_hit = 0
+        self.total = 0
+
+    def write(self, offset, value):
+        idx = self.pos + offset
+        self.total += value + idx
+        if idx >= self.buf_size:
+            self.oob_hit = 1
+        self.pos = idx
+        return idx
+
+blocks = BlockState(2)
+ring = RingDecoder(4096)
+
+i = 0
+while i < 5:
+    btype = 1 + i * 3
+    payload = 42 + i * 7
+    status = blocks.switch_type(btype)
+    offset = blocks.ctx_offset + blocks.current
+    ring.write(offset, payload)
+    i += 1
+
+print(ring.oob_hit)
+print(ring.pos)
+print(ring.total)
+`,
+    badAsm: {
+      patterns: ['cmpl', 'imull', 'addl'],
+      description: 'cmpl compares the requested block type against the num_types limit — the comparison detects the invalid type but the caller never propagates the error status upward; imull computes the corrupted context-map offset by multiplying the out-of-range block-type index by 256, producing a large displacement; addl combines that corrupted offset with the current ring buffer position to compute the final write index far beyond the allocated buffer — the write lands in adjacent heap memory, overwriting decoder metadata or neighboring allocations',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
