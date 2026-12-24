@@ -17460,6 +17460,82 @@ print(ring.total)
       description: 'cmpl compares the requested block type against the num_types limit — the comparison detects the invalid type but the caller never propagates the error status upward; imull computes the corrupted context-map offset by multiplying the out-of-range block-type index by 256, producing a large displacement; addl combines that corrupted offset with the current ring buffer position to compute the final write index far beyond the allocated buffer — the write lands in adjacent heap memory, overwriting decoder metadata or neighboring allocations',
     },
   },
+  {
+    id: 'canary-brute-force',
+    name: 'STACK CANARY BRUTE FORCE',
+    severity: 'CRITICAL',
+    category: 'Code Execution',
+    description: 'Byte-by-byte exhaustion of the stack canary through a forking server oracle, defeating stack-smashing protection in under 2048 attempts.',
+    explanation:
+      'Stack canary brute force (CWE-693 bypass) exploits forking server processes — nginx, Apache, sshd, ' +
+      'synoscgi — where every child inherits the parent\'s memory layout, including the stack canary. The attacker ' +
+      'overflows a buffer one byte into the canary slot and observes whether the child crashes (wrong byte triggers ' +
+      '__stack_chk_fail) or survives (correct byte). Since each byte has only 256 possible values and the low byte ' +
+      'of a 64-bit canary is always \\x00, the full canary is recovered in at most 7×256 = 1,792 connection ' +
+      'attempts — typically under 10 seconds. Once known, the attacker overwrites the return address without ' +
+      'triggering the canary check. First formalized in the BROP paper (Bittau et al., IEEE S&P 2014), which ' +
+      'demonstrated blind canary recovery against a production nginx server, the technique was used in ' +
+      'CVE-2023-27997 (FortiGate SSL-VPN pre-auth RCE, CVSS 9.8) where Lexfo brute-forced the canary of the ' +
+      'forking SSL daemon to build a ROP chain for remote code execution without authentication. ' +
+      'CVE-2025-12686 (Synology BeeStation, Pwn2Own 2025) exploited the same pattern: synoscgi forks per request ' +
+      'with an identical canary, enabling byte-by-byte recovery before pivoting to a full exploit chain. The ' +
+      'DynaGuard paper (Columbia University, 2015) showed this class was known since 2006 yet remained unpatched ' +
+      'in most forking daemons; re-randomizing the canary after fork() is the only reliable fix, but most servers ' +
+      'do not implement it due to performance cost and compatibility concerns. ' +
+      'In the assembly, the brute loop\'s cmpl compares each guess value against the fixed canary — addl increments ' +
+      'the guess through all candidate values per byte position; when cmpl matches, movl stores the recovered byte ' +
+      'into the known_canary slot. No re-randomization movl appears between fork iterations, so the canary ' +
+      'comparison target remains identical across all 1,792 child processes.',
+    code:
+`# CVE pattern: forking server — canary brute-forced byte by byte
+class ForkChild:
+    def __init__(self, canary):
+        self.canary = canary
+        self.alive = 1
+        self.check_count = 0
+
+    def check_guess(self, guess):
+        self.check_count += 1
+        if guess == self.canary:
+            return 1
+        self.alive = 0
+        return 0
+
+class BruteForcer:
+    def __init__(self):
+        self.known_canary = 0
+        self.attempts = 0
+        self.bytes_recovered = 0
+
+    def brute_one_byte(self, server):
+        guess = 0
+        while guess < 16:
+            child = ForkChild(server.canary)
+            self.attempts += 1
+            hit = child.check_guess(guess)
+            if hit == 1:
+                self.known_canary += guess
+                self.bytes_recovered += 1
+                return guess
+            guess += 1
+        return 0
+
+class ForkedServer:
+    def __init__(self, canary):
+        self.canary = canary
+        self.forks = 0
+
+server = ForkedServer(11)
+attacker = BruteForcer()
+recovered = attacker.brute_one_byte(server)
+result = attacker.known_canary + attacker.attempts
+print(result)
+`,
+    badAsm: {
+      patterns: ['cmpl', 'addl', 'movl'],
+      description: 'cmpl compares each guess value against the fixed canary in check_guess — the canary never changes because fork() inherits the parent\'s memory layout; addl increments the guess through all candidate byte values per position; when cmpl matches, movl stores the recovered canary byte — no re-randomization instruction appears between child forks, so the same canary is brute-forced across all 1,792 attempts',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
