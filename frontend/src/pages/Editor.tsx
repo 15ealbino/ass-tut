@@ -17536,6 +17536,102 @@ print(result)
       description: 'cmpl compares each guess value against the fixed canary in check_guess — the canary never changes because fork() inherits the parent\'s memory layout; addl increments the guess through all candidate byte values per position; when cmpl matches, movl stores the recovered canary byte — no re-randomization instruction appears between child forks, so the same canary is brute-forced across all 1,792 attempts',
     },
   },
+  {
+    id: 'vmscape-bti',
+    name: 'VMSCAPE BRANCH TARGET INJECTION',
+    severity: 'CRITICAL',
+    category: 'Information Disclosure',
+    description: 'Guest VM exploits incomplete branch predictor isolation to speculatively mistrain the host BTB, leaking hypervisor memory across the VM boundary at ~32 bytes per second.',
+    explanation:
+      'VMScape (CVE-2025-40300) is a Spectre branch target injection (BTI) variant discovered by ETH Zürich\'s ' +
+      'COMSEC group and published at IEEE S&P 2026. Unlike earlier cross-domain Spectre attacks that required ' +
+      'kernel or hypervisor gadgets, VMScape shows that a malicious guest VM can mistrain the host\'s Branch ' +
+      'Target Buffer (BTB) entries so that the host speculatively executes attacker-chosen gadget addresses when ' +
+      'processing VMEXIT transitions. The root cause is that hardware IBRS/eIBRS mitigations — designed to ' +
+      'isolate predictor state between privilege domains — do not fully partition the BTB across VM boundaries: ' +
+      'the guest\'s indirect branch history aliases into the host\'s predictor namespace, letting the guest steer ' +
+      'speculative control flow post-VMEXIT. The attack proceeds in three steps: (1) the guest repeatedly ' +
+      'executes indirect branches at congruent virtual addresses to train BTB entries that alias with host kernel ' +
+      'code paths reached after VMEXIT, (2) the guest triggers a VMEXIT (e.g. via CPUID or MMIO) so the host ' +
+      'resumes execution with the poisoned predictor state, and (3) the host speculatively follows the mistraining ' +
+      'to a disclosure gadget that loads a secret-indexed cache line, which the guest then recovers via ' +
+      'Flush+Reload or Prime+Probe. Demonstrated at 32 bytes/sec on AMD Zen 4 (EPYC 9004 series) targeting ' +
+      'KVM/QEMU, the attack affects AMD Zen 1 through Zen 5 and Intel Coffee Lake processors. AMD acknowledged ' +
+      'the issue and Linux maintainers merged a patch enforcing IBPB on every VMEXIT, which flushes the entire ' +
+      'indirect branch predictor on VM transitions at the cost of approximately 5% virtualization overhead. The ' +
+      'attack is devastating for multi-tenant cloud environments: a single malicious VM on a shared physical ' +
+      'host can read co-tenant secrets, cryptographic keys, or host kernel memory without triggering any ' +
+      'guest-visible anomaly. ' +
+      'In the assembly, the guest\'s training loop uses an indirect calll whose target is loaded via movl into a ' +
+      'register — each iteration trains the BTB to associate that branch site with the gadget address; the ' +
+      'host\'s VMEXIT handler then hits the aliased BTB entry, and the speculative movl from the secret address ' +
+      'followed by a cache-indexing addl constitutes the disclosure gadget the attacker probes via cmpl in the ' +
+      'timing loop.',
+    code:
+`# CVE pattern: guest mistrains host BTB — speculative leak across VM boundary
+class BranchPredictor:
+    def __init__(self):
+        self.btb_target = 0
+        self.trained = 0
+        self.entries = 0
+
+    def train(self, src, target):
+        self.btb_target = target
+        self.trained += 1
+        self.entries += 1
+
+    def predict(self, src):
+        return self.btb_target
+
+class GuestVM:
+    def __init__(self):
+        self.gadget_addr = 42
+        self.train_count = 0
+
+    def mistrain_btb(self, bpu):
+        i = 0
+        while i < 8:
+            bpu.train(i, self.gadget_addr)
+            self.train_count += 1
+            i += 1
+
+class HostHypervisor:
+    def __init__(self, secret):
+        self.secret = secret
+        self.cache_line = 0
+
+    def speculative_load(self, bpu, idx):
+        predicted = bpu.predict(idx)
+        if predicted == 42:
+            self.cache_line = self.secret
+        return self.cache_line
+
+class CacheSideChannel:
+    def __init__(self):
+        self.probed = 0
+        self.leaked = 0
+
+    def probe(self, host):
+        self.probed += 1
+        if host.cache_line > 0:
+            self.leaked = host.cache_line
+        return self.leaked
+
+bpu = BranchPredictor()
+guest = GuestVM()
+host = HostHypervisor(137)
+channel = CacheSideChannel()
+guest.mistrain_btb(bpu)
+host.speculative_load(bpu, 0)
+recovered = channel.probe(host)
+result = recovered + guest.train_count
+print(result)
+`,
+    badAsm: {
+      patterns: ['calll', 'movl', 'cmpl'],
+      description: 'calll executes the indirect branch whose BTB entry the guest has poisoned to point at the disclosure gadget — the predictor follows the mistraining because VMEXIT does not flush the BTB; movl speculatively loads the host\'s secret value into a register via the gadget; cmpl in the guest\'s probe loop measures which cache line was touched by the speculative load, recovering the leaked byte',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
