@@ -17632,6 +17632,90 @@ print(result)
       description: 'calll executes the indirect branch whose BTB entry the guest has poisoned to point at the disclosure gadget — the predictor follows the mistraining because VMEXIT does not flush the BTB; movl speculatively loads the host\'s secret value into a register via the gadget; cmpl in the guest\'s probe loop measures which cache line was touched by the speculative load, recovering the leaked byte',
     },
   },
+  {
+    id: 'ldap-injection',
+    name: 'LDAP INJECTION',
+    severity: 'CRITICAL',
+    category: 'Injection',
+    description: 'Unsanitized user input spliced into an LDAP filter rewrites the query logic, bypassing authentication and exfiltrating directory secrets.',
+    explanation:
+      'LDAP injection (CWE-90) occurs when user-supplied input is concatenated directly into an LDAP search ' +
+      'filter string without escaping special characters — *, (, ), \\, NUL. The attacker terminates the ' +
+      'intended filter clause and injects new filter logic: submitting username=*)(uid=*))(|(uid=* rewrites ' +
+      'a login filter from (&(uid=alice)(password=secret)) to (&(uid=*)(uid=*))(|(uid=*)(password=secret)) — ' +
+      'an always-true filter that matches every directory entry, bypassing authentication entirely. Because LDAP ' +
+      'is the authentication backbone of Active Directory, a single injection against a login flow grants the ' +
+      'attacker access to the first matching account, which in many directories is Domain Administrator. ' +
+      'Beyond authentication bypass, blind LDAP injection infers attribute values character-by-character from ' +
+      'boolean response differences — enumerating usernames, group memberships, password hashes, and internal ' +
+      'hostnames from the directory without any results being displayed. ' +
+      'CVE-2026-94053 (Apache MINA SSHD sshd-ldap, CVSS 9.1) allowed authentication bypass via LDAP filter ' +
+      'injection in versions 1.2.0 through 2.19.0 and 3.0.0-M1 through 3.0.0-M5 — an attacker could log into ' +
+      'any LDAP-backed SSH server without valid credentials. CVE-2024-33868 (linqi, CVSS 9.8) achieved critical ' +
+      'LDAP injection on Windows Active Directory before version 1.4.0.1. CVE-2026-155389 (Fireshare, CVSS 9.8) ' +
+      'exploited an unsanitized username field for full directory enumeration and admin bypass with read/write/delete ' +
+      'access to all files. The fix is identical to SQL injection: use parameterized LDAP queries or escape all ' +
+      'filter metacharacters (RFC 4515 §3) before concatenation. ' +
+      'In the assembly, addl concatenates the user-supplied payload directly into the base filter value without ' +
+      'any intervening sanitization; movl loads the combined filter into the query dispatch path — no cmpl guard ' +
+      'validates or escapes metacharacters between the user input load and the LDAP bind call, so the injected ' +
+      'filter logic reaches the directory server intact and matches all entries.',
+    code:
+`# CVE pattern: user input spliced into LDAP filter — auth bypass
+class LDAPFilter:
+    def __init__(self, base_filter):
+        self.base_filter = base_filter
+        self.bound = 0
+        self.result_count = 0
+
+    def build_query(self, username, password):
+        query = self.base_filter + username + password
+        return query
+
+    def bind(self, query_val):
+        if query_val > 0:
+            self.bound = 1
+            self.result_count += 1
+        return self.bound
+
+class Directory:
+    def __init__(self, admin_hash, user_count):
+        self.admin_hash = admin_hash
+        self.user_count = user_count
+        self.enumerated = 0
+
+    def search(self, filter_val):
+        self.enumerated = filter_val + self.admin_hash
+        return self.enumerated
+
+class Attacker:
+    def __init__(self):
+        self.stolen = 0
+        self.bypassed = 0
+
+    def inject_filter(self, wildcard_val):
+        self.bypassed = 1
+        return wildcard_val
+
+    def exfiltrate(self, data):
+        self.stolen = data
+        return self.stolen
+
+ldap = LDAPFilter(1000)
+directory = Directory(3735928559, 500)
+attacker = Attacker()
+injected = attacker.inject_filter(1094795585)
+query = ldap.build_query(injected, 0)
+ldap.bind(query)
+leaked = directory.search(query)
+stolen = attacker.exfiltrate(leaked)
+print(stolen)
+`,
+    badAsm: {
+      patterns: ['addl', 'movl'],
+      description: 'addl concatenates the attacker-supplied wildcard payload (0x41414141) directly into the base LDAP filter value with no metacharacter escaping; movl loads the combined filter into the bind dispatch path — no cmpl guard validates or strips *, (, ), or \\ between the user input load and the directory query, so the injected always-true filter matches every entry and bypasses authentication',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
