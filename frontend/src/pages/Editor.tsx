@@ -17716,6 +17716,98 @@ print(stolen)
       description: 'addl concatenates the attacker-supplied wildcard payload (0x41414141) directly into the base LDAP filter value with no metacharacter escaping; movl loads the combined filter into the bind dispatch path — no cmpl guard validates or strips *, (, ), or \\ between the user input load and the directory query, so the injected always-true filter matches every entry and bypasses authentication',
     },
   },
+  {
+    id: 'dirty-wrap',
+    name: 'DIRTY WRAP',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'kTLS send-path splice cursor wraps around after sk_msg_clone, overwriting read-only page-cache pages of setuid binaries to gain root.',
+    explanation:
+      'Dirty Wrap (CVE-2026-145930) is a local privilege escalation in the Linux kernel\'s kTLS (kernel TLS) ' +
+      'send path, present from Linux 4.20 through 7.4-rc5. When a userspace program calls splice() on a kTLS ' +
+      'socket, sk_msg_clone() copies plaintext pages into a new sk_msg but resets pages_used to zero without ' +
+      'resetting the internal copy cursor. The cursor still points past the last filled slot. On the next ' +
+      'send(), the software encrypt path advances from the stale cursor position, wraps around the ring buffer, ' +
+      'and writes ciphertext into page-cache pages that belonged to a previously spliced read-only file. Because ' +
+      'the write bypasses the VFS dirty-page mechanism, the kernel never marks those pages as modified — the ' +
+      'corruption lives only in memory and vanishes on reboot. The standard exploit targets a setuid-root ' +
+      'binary such as /bin/su: the attacker opens the binary read-only, splices its pages into the kTLS path ' +
+      'to populate the page cache, triggers the wrap to overwrite the cached code section with shellcode, then ' +
+      'executes the binary — the kernel loads the corrupted cached pages and runs attacker-controlled code as ' +
+      'root. Because containers share the host page cache, the same technique achieves container escape on any ' +
+      'host running an affected kernel with the tls module loaded. Researcher Juan Agustin Niccolini disclosed ' +
+      'the flaw on December 16, 2026, with a public PoC demonstrating practical root escalation on Ubuntu, ' +
+      'Debian, and Fedora. The fix landed in Linux 7.4-rc6 by properly resetting the cursor alongside ' +
+      'pages_used in sk_msg_clone(). Until patched, blocking the tls kernel module mitigates the attack. ' +
+      'In the assembly, addl advances the cursor past the ring boundary without any wraparound guard; movl ' +
+      'stores the ciphertext payload directly into the page-cache-backed address — no cmpl validates that the ' +
+      'destination page is writable or belongs to the socket buffer, so the overwrite silently corrupts the ' +
+      'cached setuid binary and the next execution runs the injected code as root.',
+    code:
+`# CVE pattern: kTLS splice cursor wraps — page-cache overwrite → root
+class SkMsg:
+    def __init__(self, num_pages):
+        self.num_pages = num_pages
+        self.cursor = 0
+        self.pages_used = 0
+        self.cloned = 0
+
+    def fill(self, count):
+        i = 0
+        while i < count:
+            self.pages_used += 1
+            self.cursor += 1
+            i += 1
+        return self.cursor
+
+    def splice_out(self):
+        self.cloned = self.pages_used
+        self.pages_used = 0
+        return self.cloned
+
+class PageCache:
+    def __init__(self, file_pages, suid_flag):
+        self.file_pages = file_pages
+        self.suid_flag = suid_flag
+        self.overwritten = 0
+        self.corrupted_page = 0
+
+    def write_page(self, offset, payload):
+        if offset >= self.file_pages:
+            self.corrupted_page = offset - self.file_pages
+            self.overwritten = payload
+        return self.overwritten
+
+class Exploit:
+    def __init__(self):
+        self.privilege = 0
+        self.payload = 0
+
+    def craft_shellcode(self, marker):
+        self.payload = marker
+        return self.payload
+
+    def exec_suid(self, cache_val, suid):
+        if cache_val > 0 and suid > 0:
+            self.privilege = 1
+        return self.privilege
+
+msg = SkMsg(8)
+msg.fill(8)
+spliced = msg.splice_out()
+wrap_offset = msg.cursor + 1
+cache = PageCache(8, 1)
+exploit = Exploit()
+shellcode = exploit.craft_shellcode(3735928559)
+overwrite = cache.write_page(wrap_offset, shellcode)
+root = exploit.exec_suid(overwrite, cache.suid_flag)
+print(root)
+`,
+    badAsm: {
+      patterns: ['addl', 'movl'],
+      description: 'addl advances the sk_msg copy cursor past the ring-buffer boundary without any modular wraparound guard after splice_out resets pages_used to zero; movl stores the ciphertext payload directly into the page-cache-backed memory address of the read-only setuid binary — no cmpl checks whether the destination page is writable or still belongs to the socket buffer, so the stale cursor silently overwrites /bin/su\'s cached code section and the next execve() runs attacker shellcode as root',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
