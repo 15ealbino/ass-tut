@@ -17808,6 +17808,102 @@ print(root)
       description: 'addl advances the sk_msg copy cursor past the ring-buffer boundary without any modular wraparound guard after splice_out resets pages_used to zero; movl stores the ciphertext payload directly into the page-cache-backed memory address of the read-only setuid binary — no cmpl checks whether the destination page is writable or still belongs to the socket buffer, so the stale cursor silently overwrites /bin/su\'s cached code section and the next execve() runs attacker shellcode as root',
     },
   },
+  {
+    id: 'unix-gc-escape',
+    name: 'UNIX GC ESCAPE',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'AF_UNIX garbage-collector race lets a concurrent close free a socket while the GC still references it, giving a heap UAF that enables container-to-host root escape.',
+    explanation:
+      'Unix GC Escape (CVE-2026-80521) is a heap use-after-free in the Linux kernel\'s AF_UNIX socket ' +
+      'garbage collector, present from Linux 5.15 through 7.1. The AF_UNIX subsystem includes a cycle-detecting ' +
+      'garbage collector that walks in-flight file descriptors passed over Unix domain sockets via SCM_RIGHTS. ' +
+      'When a socket carrying pending SCM_RIGHTS messages is concurrently closed on one thread while the garbage ' +
+      'collector traverses its receive queue on another, the GC increments a reference on a struct file that the ' +
+      'close path has already freed. The resulting dangling pointer gives the attacker a use-after-free primitive ' +
+      'on a heap object of a known size — struct unix_sock — inside a predictable SLUB slab cache. By spraying ' +
+      'the allocator with controlled objects of the same cache size, typically sendmsg buffers or pipe_buffer ' +
+      'structs, the attacker reclaims the freed slot and overwrites the function pointer table inside the ' +
+      'reclaimed object. The next kernel operation that dereferences the stale socket pointer calls into ' +
+      'attacker-controlled memory, achieving arbitrary code execution in ring 0. Because containers share the ' +
+      'host kernel and AF_UNIX sockets work across namespaces by default, the same primitive achieves full ' +
+      'container escape: the exploit opens a socketpair, sends file descriptors via SCM_RIGHTS to populate the ' +
+      'GC work list, races close() against the GC scan to trigger the free, sprays the slab to reclaim the slot, ' +
+      'and pivots execution to a ROP chain that calls commit_creds(prepare_kernel_cred(0)) for host root. ' +
+      'Researcher Kyle Zeng reported the flaw in July 2026; the fix landed in Linux 7.2 by holding unix_gc_lock ' +
+      'across the entire mark-and-sweep phase. DepthFirst released public exploit code targeting Ubuntu 26.04 in ' +
+      'September 2026 before Ubuntu shipped the patch, scoring CVSS 7.8 (High). Until patched, disabling ' +
+      'unprivileged user namespaces reduces the container attack surface. In the assembly, movl loads the stale ' +
+      'unix_sock pointer from the freed SLUB slot after the GC referenced an already-closed socket; call ' +
+      'dereferences the function pointer at the overwritten offset inside the reclaimed slab object — no cmpl ' +
+      'validates the target address, so the attacker\'s sprayed payload executes as ring-0 code and calls ' +
+      'commit_creds to escape the container with host root privileges.',
+    code:
+`# CVE pattern: AF_UNIX GC race → heap UAF → container escape
+class UnixSock:
+    def __init__(self, fd):
+        self.fd = fd
+        self.refcount = 1
+        self.in_flight = 0
+        self.freed = 0
+        self.func_ptr = 0
+
+    def send_rights(self, target_fd):
+        self.in_flight += 1
+        self.refcount += 1
+        return target_fd
+
+    def close(self):
+        self.refcount -= 1
+        if self.refcount < 1:
+            self.freed = 1
+        return self.freed
+
+class GCScanner:
+    def __init__(self):
+        self.stale_ref = 0
+
+    def scan(self, sock):
+        if sock.in_flight > 0 and sock.freed > 0:
+            self.stale_ref = sock.fd
+        return self.stale_ref
+
+class SlabSpray:
+    def __init__(self):
+        self.reclaimed = 0
+        self.payload = 0
+
+    def spray(self, count, marker):
+        i = 0
+        while i < count:
+            self.payload = marker
+            i += 1
+        self.reclaimed = 1
+        return self.reclaimed
+
+    def hijack(self, sock):
+        if self.reclaimed > 0:
+            sock.func_ptr = self.payload
+        return sock.func_ptr
+
+sock = UnixSock(42)
+sock.send_rights(43)
+sock.close()
+gc = GCScanner()
+dangling = gc.scan(sock)
+spray = SlabSpray()
+spray.spray(64, 3735928559)
+fptr = spray.hijack(sock)
+root = 0
+if fptr > 0:
+    root = 1
+print(root)
+`,
+    badAsm: {
+      patterns: ['movl', 'call'],
+      description: 'movl loads the stale unix_sock pointer from the freed SLUB slot after the garbage collector incremented a reference on an already-closed socket — the slot now holds attacker-sprayed pipe_buffer data; call dereferences the function pointer at the overwritten offset inside the reclaimed slab object without any cmpl validating that the target address belongs to a live kernel function, so the attacker\'s sprayed payload executes as ring-0 code and calls commit_creds(prepare_kernel_cred(0)) to escape the container with host root privileges',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
