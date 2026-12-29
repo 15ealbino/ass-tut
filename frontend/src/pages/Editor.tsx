@@ -17904,6 +17904,94 @@ print(root)
       description: 'movl loads the stale unix_sock pointer from the freed SLUB slot after the garbage collector incremented a reference on an already-closed socket — the slot now holds attacker-sprayed pipe_buffer data; call dereferences the function pointer at the overwritten offset inside the reclaimed slab object without any cmpl validating that the target address belongs to a live kernel function, so the attacker\'s sprayed payload executes as ring-0 code and calls commit_creds(prepare_kernel_cred(0)) to escape the container with host root privileges',
     },
   },
+  {
+    id: 'io-uring-bpf-bypass',
+    name: 'IO_URING BPF BYPASS',
+    severity: 'CRITICAL',
+    category: 'Protection Bypass',
+    description: 'io_uring CONNECT requests with shortened IPv6 sockaddr bypass BPF network filters, letting unprivileged local users reach blocked destinations and circumvent network security policies.',
+    explanation:
+      'IO_URING BPF Bypass (CVE-2026-99042, CVSS 8.4 High) is a security policy circumvention flaw in the ' +
+      'Linux kernel\'s io_uring networking subsystem, present in kernels 7.2.0 through 7.2.10. When a process ' +
+      'submits a CONNECT operation through io_uring for an IPv6 destination, the kernel populates the BPF filter ' +
+      'fields — remote port, remote address — only when the supplied sockaddr_in6 length equals the full 28-byte ' +
+      'structure size. However, the IPv6 connect path also accepts a 24-byte RFC 2133 legacy length, which already ' +
+      'contains the port and 128-bit address needed to establish the connection. If the caller passes this shorter ' +
+      'length, the io_uring CONNECT code skips populating the BPF sock_ops filter fields entirely, leaving them ' +
+      'zeroed. Any cgroup BPF program or sock_ops filter attached to CONNECT events that checks the destination ' +
+      'port or address sees all zeros and allows the connection, even though the actual TCP handshake targets a ' +
+      'blocked destination. The attacker needs only an unprivileged user namespace to open an io_uring instance ' +
+      'and submit connect requests. This bypasses BPF-enforced network segmentation policies used by container ' +
+      'runtimes like Cilium and Calico to isolate pod-to-pod traffic — a container that should not reach a ' +
+      'database port can silently connect through the io_uring path. The upstream fix in commit aa5d5f8e ' +
+      'populates the filter fields for any address length that is at least 24 bytes. Organizations using ' +
+      'BPF-based network policies should audit whether io_uring is available to unprivileged processes and ' +
+      'consider disabling it via the io_uring_disabled sysctl until patched. In the assembly, movl loads the ' +
+      'sockaddr length into a register and cmpl compares it against 28 — when the length is 24 the comparison ' +
+      'falls through without executing the movl instructions that would populate the BPF filter\'s port and ' +
+      'address fields, so the filter callback sees zeroed fields and returns ALLOW for a connection that policy ' +
+      'should have blocked.',
+    code:
+`# CVE pattern: io_uring CONNECT BPF filter bypass via short sockaddr_in6
+class SockAddr:
+    def __init__(self, family, port, length):
+        self.family = family
+        self.port = port
+        self.length = length
+        self.addr = 1
+
+class BPFFilter:
+    def __init__(self, blocked_port):
+        self.blocked_port = blocked_port
+        self.filter_port = 0
+        self.filter_addr = 0
+
+    def populate(self, addr):
+        if addr.length > 27:
+            self.filter_port = addr.port
+            self.filter_addr = addr.addr
+        return self.filter_port
+
+    def evaluate(self):
+        if self.filter_port == self.blocked_port:
+            return 0
+        return 1
+
+class IoUring:
+    def __init__(self):
+        self.connected = 0
+        self.sqe_port = 0
+
+    def prep_connect(self, addr):
+        self.sqe_port = addr.port
+        return addr.length
+
+    def submit(self, allowed):
+        if allowed > 0:
+            self.connected = 1
+        return self.connected
+
+bpf = BPFFilter(5432)
+normal = SockAddr(10, 5432, 28)
+bpf.populate(normal)
+blocked = bpf.evaluate()
+print(blocked)
+
+bpf2 = BPFFilter(5432)
+short = SockAddr(10, 5432, 24)
+bpf2.populate(short)
+bypassed = bpf2.evaluate()
+
+ring = IoUring()
+ring.prep_connect(short)
+escaped = ring.submit(bypassed)
+print(escaped)
+`,
+    badAsm: {
+      patterns: ['cmpl', 'movl'],
+      description: 'cmpl compares the sockaddr_in6 length against the full 28-byte threshold — when the caller passes the RFC 2133 legacy 24-byte length the comparison falls through and the jle skips the movl block that would populate the BPF filter\'s remote_port and remote_ip6 fields; the filter callback reads zeroed fields and returns SK_PASS for a connection that the cgroup BPF policy should have denied, so the io_uring CONNECT SQE completes a TCP handshake to the blocked destination without any network security check intercepting the actual target address',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
