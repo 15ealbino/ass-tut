@@ -17992,6 +17992,96 @@ print(escaped)
       description: 'cmpl compares the sockaddr_in6 length against the full 28-byte threshold — when the caller passes the RFC 2133 legacy 24-byte length the comparison falls through and the jle skips the movl block that would populate the BPF filter\'s remote_port and remote_ip6 fields; the filter callback reads zeroed fields and returns SK_PASS for a connection that the cgroup BPF policy should have denied, so the io_uring CONNECT SQE completes a TCP handshake to the blocked destination without any network security check intercepting the actual target address',
     },
   },
+  {
+    id: 'confused-tcp',
+    name: 'CONFUSEDTCP',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'Forged ICMPv4 fragmentation-needed errors install a smaller IPv4 route on an IPv6 TCP socket, causing the IPv6 transmit path to read past the allocation boundary and corrupt kernel memory remotely.',
+    explanation:
+      'ConfusedTCP (CVE-2026-157840, CVSS 8.1 High) is a protocol type confusion vulnerability in the Linux ' +
+      'kernel\'s TCP/IPv6 networking stack, affecting kernels from 2.6.12 through 7.3. When an IPv6 TCP socket ' +
+      'receives a forged ICMPv4 "fragmentation needed" error that quotes the placeholder address 127.0.0.6, the ' +
+      'IPv4 ICMP error handler incorrectly processes it and caches a smaller IPv4 route object (struct rtable) in ' +
+      'the socket\'s destination cache. When the socket later transmits IPv6 traffic, the IPv6 output path reads ' +
+      'fields — such as rt6i_flags, rt6i_src, and flowlabel — at offsets beyond the smaller IPv4 route structure, ' +
+      'performing an out-of-bounds read that corrupts kernel memory. Researcher Juan Agustin Niccolini demonstrated ' +
+      'remote code execution on kernel 6.12.118 (Debian trixie) with KASLR disabled, though exploitation under ' +
+      'default hardening is significantly more constrained. The vulnerability is especially dangerous because it ' +
+      'requires no authentication — any attacker who can send spoofed ICMP packets to a dual-stack Linux server can ' +
+      'trigger it remotely. The SYN cookie route interaction path, credited to Hyunwoo Kim, provides an additional ' +
+      'attack surface. Fixed in kernels 7.4, 7.3.11, and 6.18.71 (commit 10d1066aa67c); the 6.12, 6.6, and 6.1 ' +
+      'stable branches remained unpatched as of late December 2026. In the assembly, movl loads the cached route ' +
+      'pointer and dereferences it at a fixed offset past the IPv4 structure boundary — cmpl never validates the ' +
+      'route\'s address family before the IPv6 xmit path accesses the extended rt6_info fields, so the load reads ' +
+      'whatever stale heap data lies beyond the rt_dst_alloc slab allocation, corrupting the outgoing packet ' +
+      'header or triggering a page fault that an unauthenticated remote attacker can escalate to code execution.',
+    code:
+`# CVE pattern: ConfusedTCP route confusion via forged ICMPv4 on IPv6 socket
+class Route4:
+    def __init__(self, mtu, nexthop):
+        self.mtu = mtu
+        self.nexthop = nexthop
+        self.size = 8
+
+class Route6:
+    def __init__(self, mtu, nexthop, flowlabel, hoplimit):
+        self.mtu = mtu
+        self.nexthop = nexthop
+        self.flowlabel = flowlabel
+        self.hoplimit = hoplimit
+        self.size = 16
+
+class ICMPHandler:
+    def __init__(self):
+        self.route_installed = 0
+        self.checked_family = 0
+
+    def frag_needed(self, sock, new_mtu):
+        route = Route4(new_mtu, 1)
+        sock.cached_mtu = route.mtu
+        sock.cached_size = route.size
+        self.route_installed = 1
+        return self.route_installed
+
+class TCPSock:
+    def __init__(self, family):
+        self.family = family
+        self.cached_mtu = 0
+        self.cached_size = 0
+        self.corrupted = 0
+        self.oob_read = 0
+
+    def attach_route6(self, route):
+        self.cached_mtu = route.mtu
+        self.cached_size = route.size
+        return self.cached_mtu
+
+    def xmit_v6(self):
+        if self.family == 6 and self.cached_size < 16:
+            self.oob_read = 1
+            self.corrupted = 1
+        return self.corrupted
+
+# Normal: IPv6 socket with proper IPv6 route
+sock = TCPSock(6)
+r6 = Route6(1500, 1, 42, 64)
+sock.attach_route6(r6)
+safe = sock.xmit_v6()
+print(safe)
+
+# ConfusedTCP: forged ICMPv4 error on IPv6 socket
+victim = TCPSock(6)
+icmp = ICMPHandler()
+icmp.frag_needed(victim, 1280)
+oob = victim.xmit_v6()
+print(oob)
+`,
+    badAsm: {
+      patterns: ['movl', 'cmpl'],
+      description: 'movl dereferences the cached route pointer at the IPv6 rt6_info flowlabel offset — but the destination cache holds a smaller IPv4 rtable object installed by the forged ICMPv4 fragmentation-needed error, so the load reads past the slab allocation boundary into adjacent heap data; cmpl never checks the route\'s address family before the IPv6 output path accesses the extended fields, allowing the out-of-bounds read to corrupt the outgoing packet header or trigger kernel memory corruption that an unauthenticated remote attacker can escalate to code execution',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
