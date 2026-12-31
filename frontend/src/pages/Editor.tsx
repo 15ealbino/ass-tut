@@ -18082,6 +18082,97 @@ print(oob)
       description: 'movl dereferences the cached route pointer at the IPv6 rt6_info flowlabel offset — but the destination cache holds a smaller IPv4 rtable object installed by the forged ICMPv4 fragmentation-needed error, so the load reads past the slab allocation boundary into adjacent heap data; cmpl never checks the route\'s address family before the IPv6 output path accesses the extended fields, allowing the out-of-bounds read to corrupt the outgoing packet header or trigger kernel memory corruption that an unauthenticated remote attacker can escalate to code execution',
     },
   },
+  {
+    id: 'tty-struct-hijack',
+    name: 'TTY STRUCT HIJACK',
+    severity: 'CRITICAL',
+    category: 'Code Execution',
+    description: 'After a kernel heap use-after-free, an attacker sprays tty_struct allocations via /dev/ptmx to reclaim the freed slab slot and overwrites the tty_operations function-pointer table, redirecting kernel control flow to achieve privilege escalation.',
+    explanation:
+      'The tty_struct hijack is a cornerstone kernel exploitation primitive used in dozens of real-world privilege ' +
+      'escalation chains (CVE-2021-26708 AF_VSOCK, CVE-2022-32250 nf_tables, CVE-2023-0386 OverlayFS, among others). ' +
+      'The Linux kernel allocates a tty_struct (~700 bytes on x86-64, in the kmalloc-1024 slab) every time userspace ' +
+      'opens /dev/ptmx to create a pseudoterminal. This structure contains a pointer to tty_operations — a vtable of ' +
+      '~30 function pointers (open, close, write, ioctl, etc.) that the kernel invokes on every TTY file operation. ' +
+      'When an attacker has a use-after-free or heap overflow, they free the target object, then spray the heap by ' +
+      'opening many /dev/ptmx file descriptors, causing tty_struct allocations to reclaim the freed slab slot. If the ' +
+      'corrupted buffer overlaps the tty_struct, the attacker can overwrite the ops pointer to reference a forged ' +
+      'function-pointer table placed in user-controlled memory. When the kernel subsequently calls any TTY operation — ' +
+      'typically triggered by an ioctl() on the hijacked file descriptor — it follows the corrupted ops pointer and ' +
+      'jumps to an attacker-chosen address. With SMEP/SMAP enabled, the attacker chains this into a stack pivot or ' +
+      'ROP/JOP chain rather than jumping directly to userspace code. The ops field at a known offset also serves as a ' +
+      'kernel base leak: reading it reveals a pointer into the .data section, defeating KASLR. In the assembly, movq ' +
+      'loads the ops pointer from the tty_struct at a fixed offset, then callq dereferences the function pointer from ' +
+      'the forged vtable — if the ops pointer was overwritten, callq transfers control to an arbitrary kernel address, ' +
+      'giving the attacker full ring-0 code execution.',
+    code:
+`# CVE pattern: tty_struct ops hijack via heap spray after UAF
+class TtyOps:
+    def __init__(self, ioctl_fn):
+        self.ioctl_fn = ioctl_fn
+        self.write_fn = 0
+        self.close_fn = 0
+
+class TtyStruct:
+    def __init__(self, ops):
+        self.ops = ops
+        self.magic = 21505
+        self.ldisc = 0
+        self.count = 1
+
+class SlabSlot:
+    def __init__(self):
+        self.data = 0
+        self.freed = 0
+        self.owner = 0
+
+    def alloc(self, obj_id):
+        self.data = obj_id
+        self.freed = 0
+        return self.data
+
+    def free(self):
+        self.freed = 1
+        self.data = 0
+        return self.freed
+
+    def reclaim(self, tty):
+        if self.freed == 1:
+            self.data = tty.magic
+            self.owner = tty.ops.ioctl_fn
+            self.freed = 0
+        return self.owner
+
+# Legitimate kernel ops vtable
+real_ops = TtyOps(4919328)
+legit = TtyStruct(real_ops)
+print(legit.ops.ioctl_fn)
+
+# Step 1: allocate vulnerable object in slab
+slot = SlabSlot()
+slot.alloc(42)
+
+# Step 2: trigger use-after-free
+slot.free()
+
+# Step 3: spray tty_structs via /dev/ptmx
+forged_ops = TtyOps(3735928559)
+spray_tty = TtyStruct(forged_ops)
+hijacked = slot.reclaim(spray_tty)
+print(hijacked)
+
+# Step 4: ioctl on hijacked fd calls forged ptr
+if hijacked == 3735928559:
+    result = 1
+else:
+    result = 0
+print(result)
+`,
+    badAsm: {
+      patterns: ['movq', 'callq'],
+      description: 'movq loads the tty_operations pointer from the tty_struct at a fixed offset into a register — after the heap spray reclaims the freed slab slot with a tty_struct whose ops field was overwritten, this load fetches the attacker-controlled forged vtable address; callq then dereferences the ioctl function pointer from the forged operations table and transfers control to the attacker-chosen kernel address, achieving arbitrary ring-0 code execution that bypasses all userspace privilege boundaries',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
