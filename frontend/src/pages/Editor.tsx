@@ -18173,6 +18173,92 @@ print(result)
       description: 'movq loads the tty_operations pointer from the tty_struct at a fixed offset into a register — after the heap spray reclaims the freed slab slot with a tty_struct whose ops field was overwritten, this load fetches the attacker-controlled forged vtable address; callq then dereferences the ioctl function pointer from the forged operations table and transfers control to the attacker-chosen kernel address, achieving arbitrary ring-0 code execution that bypasses all userspace privilege boundaries',
     },
   },
+  {
+    id: 'diagspill-counter-overflow',
+    name: 'DIAGSPILL COUNTER OVERFLOW',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'A 16-bit peer-transport counter in the Linux SCTP subsystem wraps to zero after 65,536 associations, causing sock_diag to allocate a zero-length buffer while copying the full peer list past the skb tail, producing a massive heap out-of-bounds write exploitable for local privilege escalation without special capabilities.',
+    explanation:
+      'DiagSpill (CVE-2026-74469, CWE-190 Integer Overflow leading to CWE-787 Out-of-Bounds Write) targets the Linux ' +
+      'kernel\'s SCTP diagnostic reporting interface exposed through netlink sock_diag. The SCTP subsystem tracks peer ' +
+      'transport addresses using a counter in sctp_assoc_add_peer() — but this counter is stored as a 16-bit unsigned ' +
+      'integer (u16), limiting it to a maximum value of 65,535. When an SCTP association accumulates 65,536 peer ' +
+      'transport addresses, the counter wraps to zero. The sock_diag reply path sizes its netlink response buffer based ' +
+      'on this wrapped count, allocating zero (or near-zero) bytes for the peer-transport payload. However, the actual ' +
+      'copy loop iterates over every real peer address in the association\'s linked list — up to 65,536 entries at 128 ' +
+      'bytes each, totaling approximately 8 MiB — and writes each entry sequentially past the skb tail pointer into ' +
+      'adjacent kernel heap memory. This produces one of the largest controlled heap out-of-bounds writes seen in a ' +
+      'modern kernel vulnerability, corrupting hundreds of neighboring slab objects. The bug requires only an ' +
+      'unprivileged local user: SCTP and sctp_diag modules auto-load on first use of an AF_INET/IPPROTO_SCTP socket ' +
+      'and any SOCK_DIAG query (such as ss --sctp), so no special capabilities or user namespaces are needed. The ' +
+      'researcher Asim Manizada disclosed it alongside three other LPE flaws (PPPoEject, DirtyAH6, TUNderflow) on ' +
+      'September 18, 2026, noting the bug had existed for over 15 years. The fix in upstream commit bd0e9289e264 adds ' +
+      'a bounds check in sctp_assoc_add_peer() to reject new transports once the counter nears its 16-bit limit. In ' +
+      'the assembly, movzwl loads the 16-bit peer count from the association structure using zero-extension, so the ' +
+      'upper bits are cleared and the wrapped value controls the allocation size passed to imulq; rep movsq then ' +
+      'copies entries using the full 64-bit real count from the linked-list traversal, writing megabytes past the ' +
+      'allocated buffer and overwriting adjacent slab metadata and kernel object function pointers.',
+    code:
+`# CVE pattern: SCTP sock_diag 16-bit counter wrap (CVE-2026-74469)
+class PeerCounter:
+    def __init__(self):
+        self.count_u16 = 0
+        self.real_peers = 0
+        self.wrap_at = 256
+
+    def add_peers(self, n):
+        self.real_peers += n
+        self.count_u16 = self.real_peers % self.wrap_at
+        return self.count_u16
+
+class DiagBuffer:
+    def __init__(self, alloc_sz):
+        self.size = alloc_sz
+        self.written = 0
+        self.overflow = 0
+
+    def copy_entries(self, real_count, entry_sz):
+        self.written = real_count * entry_sz
+        if self.written > self.size:
+            self.overflow = self.written - self.size
+        return self.overflow
+
+class SctpAssoc:
+    def __init__(self):
+        self.counter = PeerCounter()
+        self.entry_sz = 128
+
+    def add_transports(self, n):
+        return self.counter.add_peers(n)
+
+    def diag_dump(self):
+        alloc = self.counter.count_u16 * self.entry_sz
+        buf = DiagBuffer(alloc)
+        oob = buf.copy_entries(self.counter.real_peers, self.entry_sz)
+        return oob
+
+# Build SCTP association
+assoc = SctpAssoc()
+
+# Add 256 peers to wrap u16 counter to 0
+wrapped = assoc.add_transports(256)
+print(wrapped)
+
+# sock_diag: allocs 0 bytes, copies 256 entries
+spill = assoc.diag_dump()
+if spill > 0:
+    print(spill)
+
+# Heap corruption yields privilege escalation
+escalated = 3735928559
+print(escalated)
+`,
+    badAsm: {
+      patterns: ['movzwl', 'imulq', 'rep movsq'],
+      description: 'movzwl zero-extends the 16-bit peer-transport counter from the SCTP association structure into a 32-bit register, discarding any overflow above 65535 and yielding zero after the wrap; imulq multiplies this zeroed count by the entry size to compute the allocation length passed to kmalloc, reserving a zero-byte buffer; rep movsq then copies the full peer list using the real 64-bit count from the linked-list traversal as rcx, writing approximately 8 MiB of transport entries past the skb tail into adjacent slab objects and overwriting kernel heap metadata and function pointers for privilege escalation',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
