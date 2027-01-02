@@ -20,6 +20,7 @@ from app.constructs import analyze_constructs
 from app.strength import analyze_strength
 from app.overflow import analyze_overflow
 from app.divzero import analyze_divzero
+from app.truncation import analyze_truncation
 from app.cycle_cost import analyze_cycles
 from app.transpiler import TranspileError, build_line_map, transpile
 
@@ -1149,6 +1150,15 @@ async def compile_python(python_source: str) -> dict:
     # to the strength pass's cost-lens view of the same idiv. Keyed off the
     # Python source (not the asm), like the strength and overflow passes.
     divzero_summary = analyze_divzero(line_map, python_source)
+    # Source-level division-semantics divergence hints: flag each Python line
+    # whose divide computes a quietly WRONG answer versus Python, because the
+    # transpiler maps both `/` (Python true division → float) and `//` (Python
+    # floor division → rounds toward −∞) onto the one C `int` divide that
+    # truncates toward zero. A `/` drops its fraction ("truediv-trunc"); a `//`
+    # with a negative operand is off by one ("floordiv-neg"). The wrong-answer
+    # lens on the same idiv the strength (cost) and divzero (crash) passes read.
+    # Keyed off the Python source (not the asm), like those sibling passes.
+    truncation_summary = analyze_truncation(line_map, python_source)
     # Classify each mapped Python line by construct kind (assign / for / if /
     # def / return / …) — the near-end-of-pipeline complement to the asm-scan
     # passes. Keyed off the Python AST (no asm needed); names the statement each
@@ -1177,5 +1187,6 @@ async def compile_python(python_source: str) -> dict:
         "strength_summary": strength_summary,
         "overflow_summary": overflow_summary,
         "divzero_summary": divzero_summary,
+        "truncation_summary": truncation_summary,
         "construct_summary": construct_summary,
     }

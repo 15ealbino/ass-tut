@@ -47,6 +47,19 @@ class DivZeroHint(BaseModel):
     message: str
 
 
+class TruncationHint(BaseModel):
+    # One division-semantics divergence hint for a Python line.
+    #   kind    — stable label: "truediv-trunc" (Python `/` is float division but
+    #             the transpiler emits a truncating C `int` divide, dropping the
+    #             fraction) or "floordiv-neg" (Python `//` floors toward −∞ while
+    #             C `/` truncates toward 0, so a negative operand is off by one).
+    #   message — plain-English note tying the Python divide to the truncating
+    #             `idiv` / strength-reduced shift it becomes, and the quietly wrong
+    #             quotient that disagrees with what Python would compute.
+    kind: str
+    message: str
+
+
 class Branch(BaseModel):
     # One branch instruction as it appears on a single Python line's asm.
     #   mnemonic     — lowercased opcode with any size suffix (e.g. "jle", "jmp")
@@ -115,6 +128,16 @@ class LineMapping(BaseModel):
     # computes no per-line hints. (The crash-lens complement to strength_hints'
     # "div-var", which describes the same idiv through the cost lens.)
     divzero_hints: List[DivZeroHint] = Field(default_factory=list)
+    # Division-semantics divergence hints: source-level notes for this Python line
+    # whose divide computes a quietly WRONG answer versus Python, because the
+    # transpiler maps both `/` and `//` onto the one truncating C `int` divide —
+    # a `/` dropping its fraction ("truediv-trunc", Python float division) or a
+    # `//` with a negative operand off by one ("floordiv-neg", floor-toward-−∞ vs
+    # truncate-toward-0). Empty when the line has no flagged division, and empty
+    # for the pyghidra pipeline, which computes no per-line hints. (The
+    # wrong-answer-lens complement to divzero_hints' crash lens and strength_hints'
+    # cost lens on the same idiv.)
+    truncation_hints: List[TruncationHint] = Field(default_factory=list)
     # Branch-sense map: how this line's conditional jumps split by sense
     # ("signed", "unsigned", "equality", "unconditional", "other") — the
     # signed-vs-unsigned distinction that decides whether a comparison is safe.
@@ -262,6 +285,22 @@ class DivZeroSummary(BaseModel):
     #   risks       — every flagged line, ordered by (py_line, kind).
     risk_totals: Dict[str, int] = Field(default_factory=dict)
     risks: List[DivZeroRiskEntry] = Field(default_factory=list)
+
+
+class TruncationHintSummaryEntry(BaseModel):
+    # One flagged Python line in the program-wide truncation summary.
+    py_line: int
+    kind: str
+    message: str
+
+
+class TruncationSummary(BaseModel):
+    # Program-wide division-semantics divergence hints.
+    #   hint_totals — each hint kind mapped to the number of lines carrying it,
+    #                 ordered by kind (truediv-trunc, floordiv-neg); zeros omitted.
+    #   hints       — every flagged line, ordered by (py_line, kind).
+    hint_totals: Dict[str, int] = Field(default_factory=dict)
+    hints: List[TruncationHintSummaryEntry] = Field(default_factory=list)
 
 
 class BranchSenseSummary(BaseModel):
@@ -450,6 +489,9 @@ class CompileResponse(BaseModel):
     # Source-level division-by-zero risk hints for the transpile pipeline; None
     # for pyghidra (no per-line Python→asm mapping to hang hints off).
     divzero_summary: Optional[DivZeroSummary] = None
+    # Source-level division-semantics divergence hints for the transpile pipeline;
+    # None for pyghidra (no per-line Python→asm mapping to hang hints off).
+    truncation_summary: Optional[TruncationSummary] = None
     # Construct map for the transpile pipeline; None for pyghidra (no per-line
     # Python→asm mapping to classify).
     construct_summary: Optional[ConstructSummary] = None
