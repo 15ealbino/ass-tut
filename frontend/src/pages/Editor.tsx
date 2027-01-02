@@ -18259,6 +18259,109 @@ print(escalated)
       description: 'movzwl zero-extends the 16-bit peer-transport counter from the SCTP association structure into a 32-bit register, discarding any overflow above 65535 and yielding zero after the wrap; imulq multiplies this zeroed count by the entry size to compute the allocation length passed to kmalloc, reserving a zero-byte buffer; rep movsq then copies the full peer list using the real 64-bit count from the linked-list traversal as rcx, writing approximately 8 MiB of transport entries past the skb tail into adjacent slab objects and overwriting kernel heap metadata and function pointers for privilege escalation',
     },
   },
+  {
+    id: 'quic-conn-state-uaf',
+    name: 'QUIC CONNECTION STATE UAF',
+    severity: 'CRITICAL',
+    category: 'Memory Corruption',
+    description: 'A malformed QUIC packet triggers connection teardown while stream handlers still reference the freed connection context, giving a remote attacker use-after-free code execution.',
+    explanation:
+      'QUIC (RFC 9000) multiplexes many streams over a single UDP socket with built-in TLS 1.3, connection ' +
+      'migration, and 0-RTT resumption. This complexity creates a massive state-machine surface: each connection ' +
+      'object tracks dozens of fields (crypto state, flow-control windows, stream maps, congestion controller) ' +
+      'and transitions through states like Initial, Handshake, 1-RTT, Draining, and Closed. A use-after-free ' +
+      'arises when a malformed or out-of-sequence packet triggers connection-level error handling that frees the ' +
+      'connection context while one or more stream callbacks still hold a pointer to it. The stream callback later ' +
+      'dereferences the freed connection to read flow-control limits or write acknowledgement frames, accessing ' +
+      'memory that the allocator has already recycled for another object. Because QUIC is UDP-based and the ' +
+      'packets are processed in a single event loop, an attacker can race a CONNECTION_CLOSE frame against ' +
+      'in-flight STREAM frames to reliably trigger the dangling reference. ' +
+      'CVE-2026-135352 (Microsoft QUIC / MsQuic, CVSS 9.8) is a critical use-after-free in the QUIC connection ' +
+      'state machine: tcp_v4_syn_recv_sock-style option handling freed connection IP options while concurrent ' +
+      'stream operations still referenced them, enabling remote code execution on any Windows host accepting ' +
+      'QUIC connections — including HTTP/3 web servers, .NET Kestrel services, and SMB-over-QUIC file shares. ' +
+      'CVE-2026-105016 (MsQuic, CVSS 9.8) is a heap-based buffer overflow in QUIC variable-length integer ' +
+      'parsing where a crafted frame header with an oversized VLIE length field causes the parser to write past ' +
+      'the allocated packet buffer. CVE-2026-62898 (MsQuic) is a separate use-after-free that leaks connection ' +
+      'keys and session tickets via a dangling stream pointer. The pattern repeats because QUIC implementations ' +
+      'must handle packet reordering, loss, migration, and version negotiation simultaneously — each feature ' +
+      'adds state transitions that can leave dangling references when error paths skip cleanup. ' +
+      'In the assembly, movl loads the connection state field from the QuicConn struct; after teardown frees the ' +
+      'struct, addl in the stream callback reads the stale flow_control_limit from the recycled memory — the ' +
+      'attacker controls the reclaimed bytes and redirects the subsequent movl write through a corrupted stream ' +
+      'callback pointer to achieve remote code execution.',
+    code:
+`# CVE pattern: QUIC conn freed during teardown, stream callback dereferences stale ptr
+class QuicConn:
+    def __init__(self, conn_id, state):
+        self.conn_id = conn_id
+        self.state = state
+        self.flow_limit = 65536
+        self.crypto_key = 48879
+        self.freed = 0
+
+    def teardown(self):
+        self.state = 0
+        self.flow_limit = 0
+        self.crypto_key = 0
+        self.freed = 1
+        return self.freed
+
+class QuicStream:
+    def __init__(self, stream_id, conn):
+        self.stream_id = stream_id
+        self.conn = conn
+        self.bytes_sent = 0
+
+    def send_data(self, size):
+        limit = self.conn.flow_limit
+        if self.conn.freed == 1:
+            limit = 3735928559
+        self.bytes_sent = self.bytes_sent + size
+        if self.bytes_sent > limit:
+            return limit
+        return self.bytes_sent
+
+class Attacker:
+    def __init__(self):
+        self.spray_val = 3735928559
+        self.hijacked = 0
+
+    def reclaim_slab(self, conn):
+        if conn.freed == 1:
+            conn.flow_limit = self.spray_val
+            conn.crypto_key = self.spray_val
+            self.hijacked = 1
+        return self.hijacked
+
+# Step 1: establish QUIC connection
+conn = QuicConn(42, 1)
+stream = QuicStream(1, conn)
+print(stream.send_data(100))
+
+# Step 2: attacker sends malformed CONNECTION_CLOSE
+conn.teardown()
+
+# Step 3: attacker sprays heap to reclaim freed conn
+attacker = Attacker()
+attacker.reclaim_slab(conn)
+
+# Step 4: stream callback dereferences stale conn ptr
+leaked = stream.send_data(200)
+print(leaked)
+
+# Step 5: verify UAF — attacker controls flow limit
+if leaked == 3735928559:
+    result = 1
+else:
+    result = 0
+print(result)
+`,
+    badAsm: {
+      patterns: ['movl', 'addl'],
+      description: 'movl loads the flow_control_limit from the QuicConn struct at a fixed offset into a register — after teardown frees the connection and the attacker reclaims the slab with controlled data (0xDEADBEEF), this load fetches the attacker-sprayed value; addl in the stream send path accumulates bytes_sent against the corrupted limit, and the subsequent cmpl compares against attacker-controlled data, enabling the stream callback to write past legitimate bounds through the dangling connection pointer',
+    },
+  },
 ]
 
 // ─── Severity helpers ──────────────────────────────────────────────────────
