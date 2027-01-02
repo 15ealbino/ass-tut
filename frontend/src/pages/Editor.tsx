@@ -296,6 +296,35 @@ function formatDivZeroTotals(totals?: Record<string, number>): string {
     .join(' · ')
 }
 
+// ─── Signed floor-division / modulo semantics presentation ─────────────────
+// Backend flags a `//` or `%` on a runtime operand whose result diverges from
+// the C int division the transpiler emits: Python `//` floors toward −∞ while
+// the emitted divide truncates toward zero (floordiv-trunc), and Python `%`
+// follows the divisor's sign while C's follows the dividend's (mod-sign). A
+// silent WRONG ANSWER for negatives with no error raised — unlike the divzero
+// pass's crash. The marker is the compact glyph shown next to a flagged line in
+// the TRACE legend; the label names the kind in tooltips. Order matches the
+// backend's stable kind order.
+const SIGNED_DIVMOD_ORDER = ['floordiv-trunc', 'mod-sign'] as const
+const SIGNED_DIVMOD_MARKER: Record<string, string> = {
+  'floordiv-trunc': '⌊⌋', // Python floor vs C truncation — diverges for negatives
+  'mod-sign': '%±',        // remainder sign: Python divisor vs C dividend
+}
+const SIGNED_DIVMOD_LABEL: Record<string, string> = {
+  'floordiv-trunc': 'Python // floors vs C truncates (negatives differ)',
+  'mod-sign': 'Python % sign-of-divisor vs C sign-of-dividend',
+}
+
+// Render a divergence-count map as "Python // floors vs C truncates … 2 · …" in
+// the stable SIGNED_DIVMOD_ORDER, skipping kinds the backend already omitted.
+function formatSignedDivModTotals(totals?: Record<string, number>): string {
+  if (!totals) return ''
+  return SIGNED_DIVMOD_ORDER
+    .filter(k => (totals[k] ?? 0) > 0)
+    .map(k => `${SIGNED_DIVMOD_LABEL[k] ?? k} ${totals[k]}`)
+    .join(' · ')
+}
+
 // ─── Vulnerability catalogue ───────────────────────────────────────────────
 
 interface Vuln {
@@ -19182,6 +19211,26 @@ export default function EditorPage() {
               DIV0:: {result.divzero_summary.risks.length}
             </span>
           )}
+          {result.signed_divmod_summary?.risk_totals && formatSignedDivModTotals(result.signed_divmod_summary.risk_totals) && (
+            <span
+              title={`Signed //,% divergences — a floor-divide or modulo on a runtime operand whose result silently differs from the C int division the transpiler emits: ${formatSignedDivModTotals(result.signed_divmod_summary.risk_totals)}. Python's // floors toward −∞ but the emitted idiv (or the sar+sign-fix gcc uses for a power-of-two divisor) truncates toward zero, and Python's % follows the divisor's sign while C's follows the dividend's. They agree for non-negative operands but DIVERGE for negatives — e.g. -7 // 2 is -4 in Python but -3 here, and -7 % 3 is 2 in Python but -1 here — a wrong answer with no error raised (unlike the catchable ZeroDivisionError the DIV0 chip covers). Click a flagged line below to see the idiv it becomes.`}
+              style={{
+                fontSize: 9,
+                fontWeight: 700,
+                color: 'var(--text-muted)',
+                border: '1px solid var(--border-mid)',
+                borderRadius: 2,
+                padding: '0 6px',
+                letterSpacing: '0.08em',
+                marginRight: 6,
+                whiteSpace: 'nowrap',
+                fontFamily: 'Fira Code, monospace',
+                cursor: 'help',
+              }}
+            >
+              SIGNDIV:: {result.signed_divmod_summary.risks.length}
+            </span>
+          )}
           {result.construct_summary?.construct_totals && formatConstructTotals(result.construct_summary.construct_totals) && (
             <span
               title={`Construct map — the kind of Python statement on each mapped line: ${formatConstructTotals(result.construct_summary.construct_totals)}. Each construct lowers to a recognisable asm shape, so naming it points the eye straight at that shape in the ASM pane: a 'for' becomes a BACKWARD conditional jump (the loop back-edge), an 'if'/'elif' a FORWARD jump around its body (the branch-around), a 'def' a prologue/epilogue (push %ebp … leave; ret), a 'return' loads %eax then returns, a 'break' is an unconditional jump out of the loop. Reading those shapes off a disassembly — loop = backward branch, if/else = forward-around — is a day-one reverse-engineering skill; this chip is the Python-keyword→asm-shape key. Hover a line below for its own shape hint.`}
@@ -19234,6 +19283,10 @@ export default function EditorPage() {
             const divzeroTitle = divzero.length
               ? `\n${divzero.map(d => `⊘ ${DIVZERO_LABEL[d.kind] ?? d.kind}: ${d.message}`).join('\n')}`
               : ''
+            const signedDivMod = mapping.signed_divmod_hints ?? []
+            const signedDivModTitle = signedDivMod.length
+              ? `\n${signedDivMod.map(s => `${SIGNED_DIVMOD_MARKER[s.kind] ?? '⌊⌋'} ${SIGNED_DIVMOD_LABEL[s.kind] ?? s.kind}: ${s.message}`).join('\n')}`
+              : ''
             const branchTitle = formatBranchSenses(mapping.branch_sense_counts)
               ? ` — branch: ${formatBranchSenses(mapping.branch_sense_counts)}`
               : ''
@@ -19269,7 +19322,7 @@ export default function EditorPage() {
                   boxShadow: isActive ? `0 0 6px ${mapping.color}55` : 'none',
                   transition: 'all 0.1s',
                 }}
-                title={`Line ${pyLine}: ${line} — ${count} asm instr${formTitle}${cycTitle}${mixTitle}${regsTitle}${memTitle}${addrTitle}${eflagsTitle}${branchTitle}${flagTitle}${hintTitle}${overflowTitle}${divzeroTitle}`}
+                title={`Line ${pyLine}: ${line} — ${count} asm instr${formTitle}${cycTitle}${mixTitle}${regsTitle}${memTitle}${addrTitle}${eflagsTitle}${branchTitle}${flagTitle}${hintTitle}${overflowTitle}${divzeroTitle}${signedDivModTitle}`}
               >
                 L{pyLine}: {line.trim().slice(0, 24)}{line.trim().length > 24 ? '…' : ''}
                 {count > 0 && (
@@ -19307,6 +19360,15 @@ export default function EditorPage() {
                     title={DIVZERO_LABEL[d.kind] ?? d.kind}
                   >
                     {DIVZERO_MARKER[d.kind] ?? '⊘'}
+                  </span>
+                ))}
+                {signedDivMod.map(s => (
+                  <span
+                    key={s.kind}
+                    style={{ color: 'var(--green)', marginLeft: 3, fontWeight: 700 }}
+                    title={SIGNED_DIVMOD_LABEL[s.kind] ?? s.kind}
+                  >
+                    {SIGNED_DIVMOD_MARKER[s.kind] ?? '⌊⌋'}
                   </span>
                 ))}
               </button>

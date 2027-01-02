@@ -47,6 +47,20 @@ class DivZeroHint(BaseModel):
     message: str
 
 
+class SignedDivModHint(BaseModel):
+    # One signed floor-division / modulo semantics hint for a Python line.
+    #   kind    — stable label: "floordiv-trunc" (a `//` whose Python floor
+    #             diverges from the emitted C truncating divide) or "mod-sign" (a
+    #             `%` whose Python sign-of-divisor diverges from C's
+    #             sign-of-dividend remainder).
+    #   message — plain-English note tying the Python `//`/`%` to the single
+    #             `idiv` (or pow2 shift + sign-fix) it becomes, and the silent
+    #             wrong answer for negative operands that Python never produces —
+    #             a correctness divergence with no error raised.
+    kind: str
+    message: str
+
+
 class Branch(BaseModel):
     # One branch instruction as it appears on a single Python line's asm.
     #   mnemonic     — lowercased opcode with any size suffix (e.g. "jle", "jmp")
@@ -115,6 +129,16 @@ class LineMapping(BaseModel):
     # computes no per-line hints. (The crash-lens complement to strength_hints'
     # "div-var", which describes the same idiv through the cost lens.)
     divzero_hints: List[DivZeroHint] = Field(default_factory=list)
+    # Signed floor-division / modulo semantics hints: source-level notes for this
+    # Python line whose `//` or `%` on a runtime operand diverges from the C int
+    # division the transpiler emits — Python `//` floors toward −∞ while the
+    # emitted divide truncates toward zero ("floordiv-trunc"), and Python `%`
+    # follows the divisor's sign while C's follows the dividend's ("mod-sign"). A
+    # silent wrong answer for negative operands with no error raised. Empty when
+    # the line has no flagged `//`/`%`, and empty for the pyghidra pipeline, which
+    # computes no per-line hints. (The correctness-lens complement to
+    # strength_hints' cost view and divzero_hints' crash view of the same idiv.)
+    signed_divmod_hints: List[SignedDivModHint] = Field(default_factory=list)
     # Branch-sense map: how this line's conditional jumps split by sense
     # ("signed", "unsigned", "equality", "unconditional", "other") — the
     # signed-vs-unsigned distinction that decides whether a comparison is safe.
@@ -262,6 +286,22 @@ class DivZeroSummary(BaseModel):
     #   risks       — every flagged line, ordered by (py_line, kind).
     risk_totals: Dict[str, int] = Field(default_factory=dict)
     risks: List[DivZeroRiskEntry] = Field(default_factory=list)
+
+
+class SignedDivModRiskEntry(BaseModel):
+    # One flagged Python line in the program-wide signed-divmod summary.
+    py_line: int
+    kind: str
+    message: str
+
+
+class SignedDivModSummary(BaseModel):
+    # Program-wide signed floor-division / modulo semantics hints.
+    #   risk_totals — each kind mapped to the number of lines carrying it,
+    #                 ordered by kind (floordiv-trunc, mod-sign); zeros omitted.
+    #   risks       — every flagged line, ordered by (py_line, kind).
+    risk_totals: Dict[str, int] = Field(default_factory=dict)
+    risks: List[SignedDivModRiskEntry] = Field(default_factory=list)
 
 
 class BranchSenseSummary(BaseModel):
@@ -450,6 +490,9 @@ class CompileResponse(BaseModel):
     # Source-level division-by-zero risk hints for the transpile pipeline; None
     # for pyghidra (no per-line Python→asm mapping to hang hints off).
     divzero_summary: Optional[DivZeroSummary] = None
+    # Source-level signed floor-division / modulo semantics hints for the transpile
+    # pipeline; None for the pyghidra pipeline.
+    signed_divmod_summary: Optional[SignedDivModSummary] = None
     # Construct map for the transpile pipeline; None for pyghidra (no per-line
     # Python→asm mapping to classify).
     construct_summary: Optional[ConstructSummary] = None
