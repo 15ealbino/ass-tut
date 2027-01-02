@@ -65,6 +65,13 @@ export interface LineMapping {
   // runtime divisor that may reach zero ("div-by-runtime", CWE-369). Empty when
   // nothing fires. The crash-lens complement to strength_hints' "div-var".
   divzero_hints?: DivZeroHint[]
+  // Floor-division / modulo sign-semantics hints: source-level notes for this
+  // line whose `//` or `%` lowers to a C `int` divide whose VALUE diverges from
+  // Python for negative operands — C `/` truncates toward zero instead of
+  // flooring ("floordiv-trunc") and C `%` takes the dividend's sign instead of
+  // the divisor's ("mod-sign"). Empty when nothing fires. The value-semantics
+  // complement to divzero_hints / strength_hints on the same idiv.
+  divmod_hints?: DivModHint[]
   // Branch-sense map: how this line's conditional jumps split by sense
   // (signed / unsigned / equality / unconditional / other). Only nonzero senses
   // are present. The signed-vs-unsigned split is the comparison-safety signal.
@@ -170,6 +177,31 @@ export interface DivZeroSummary {
   // omitted); risks lists every flagged line, ordered by (py_line, kind).
   risk_totals: Record<string, number>
   risks: DivZeroSummaryEntry[]
+}
+
+export interface DivModHint {
+  // "floordiv-trunc" | "mod-sign" — a stable label for grouping / marking.
+  kind: string
+  // Plain-English note on the Python→C value divergence: C integer `/` truncates
+  // toward zero (not Python's floor) and C `%` takes the dividend's sign (not the
+  // divisor's), so for negative operands the compiled asm returns a different
+  // number than Python — pointing at the `idiv` the line became.
+  message: string
+}
+
+export interface DivModSummaryEntry {
+  py_line: number
+  kind: string
+  message: string
+}
+
+export interface DivModSummary {
+  // Program-wide floor-division / modulo sign-semantics hints. risk_totals maps
+  // each kind to the number of lines carrying it (ordered floordiv-trunc,
+  // mod-sign; zeros omitted); risks lists every flagged line, ordered by
+  // (py_line, kind).
+  risk_totals: Record<string, number>
+  risks: DivModSummaryEntry[]
 }
 
 export interface Branch {
@@ -339,6 +371,9 @@ export interface CompileResponse {
   // Source-level division-by-zero risk hints (transpile pipeline); null/absent
   // for pyghidra (no per-line Python→asm mapping to hang hints off).
   divzero_summary?: DivZeroSummary | null
+  // Source-level floor-division / modulo sign-semantics hints (transpile
+  // pipeline); null/absent for pyghidra (no per-line Python→asm mapping).
+  divmod_summary?: DivModSummary | null
   // Construct map (transpile pipeline); null/absent for pyghidra.
   construct_summary?: ConstructSummary | null
 }
